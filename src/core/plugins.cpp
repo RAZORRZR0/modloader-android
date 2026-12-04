@@ -37,10 +37,18 @@ void Loader::LoadPlugins()
         }
                 
                 
+#ifdef __ANDROID__
+        // Bundled plugins ship in the APK's native lib dir as libstd.<name>.so, next to libmodloader.so
+        FilesWalk(this->modulePath, "libstd.*.so", false, [this](FileWalkInfo& file)
+        {
+            if(!file.is_dir) LoadPlugin(file.filepath);
+            return true;
+        });
+#endif
         // Iterate on each dll plugin and load it
         FilesWalk("", "*.*", true, [this](FileWalkInfo& file)
         {
-            if(!file.is_dir && !strcmp(file.filext, "dll", false))
+            if(!file.is_dir && (!strcmp(file.filext, "dll", false) || !strcmp(file.filext, "so", false)))   // android: .so
                 LoadPlugin(file.filepath);
             return true;
         });
@@ -116,7 +124,7 @@ bool Loader::LoadPlugin(std::string filename)
 
 
     // Load the plugin module, use full path because we don't want to conflict with any other plugin with same name but different directory
-    if(module = LoadLibraryA((this->modloaderPath + this->pluginPath + modulename).c_str()))
+    if(module = LoadLibraryA((IsAbsolutePath(modulename)? filename : this->modloaderPath + this->pluginPath + modulename).c_str()))   // android: bundled plugins have absolute paths
     {
         Log("Loading plugin module \"%s\"", modulename);
         auto GetLoaderVersion = (modloader_fGetLoaderVersion) GetProcAddress(module, "GetLoaderVersion");

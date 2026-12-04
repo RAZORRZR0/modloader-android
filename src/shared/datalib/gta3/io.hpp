@@ -218,7 +218,7 @@ struct parse_from_file
     template<class StoreType>
     bool operator()(StoreType& store, const char* filename) const
     {
-        std::ifstream stream(filename, std::ios::binary);   // open as binary even if we are working with text
+        std::ifstream stream(ml_path(filename), std::ios::binary);   // android: ml_path (slashes, case)   // open as binary even if we are working with text
                                                             // first because well need to determine the file size
                                                             // and why to reopen it if getline works here and we gonna trim line endings?
         if(stream)
@@ -231,7 +231,7 @@ struct parse_from_file
                     auto ufilesize = (size_t)filesize;
                     std::unique_ptr<char[]> buffer(new char[ufilesize]);
                     if(stream.seekg(0, std::ios::beg) && stream.read(&buffer[0], filesize))
-                        return parse_from_stream()(store, std::make_pair(&buffer[0], &buffer[ufilesize]));
+                        { auto bufpair = std::make_pair(&buffer[0], &buffer[ufilesize]); return parse_from_stream()(store, bufpair); }   // android: no rvalue to non-const ref
                 }
             }
 
@@ -266,7 +266,7 @@ struct store_merger
         template<class StoreType, class ForwardIterator, class DomFlags>
         bool operator()(const char* outfilename, ForwardIterator st_begin, ForwardIterator st_end, DomFlags domflags)
         {
-            std::ofstream stream(outfilename);
+            std::ofstream stream(ml_path(outfilename));   // android: ml_path (slashes)
             if(stream)
             {
                 std::for_each(st_begin, st_end, [](StoreType& store) { store.premerge(); });

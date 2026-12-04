@@ -69,12 +69,21 @@ bool DataPlugin::OnStartup()
         LazyGtaDatPatch();
 
         // Hook allowing us to know when we are ready to know about the model names of the game
+#ifdef __ANDROID__
+        using modelinfo_hook =  function_hooker<0x5B925F, void(char*, bool)>;   // android: CObjectData::Initialise(char*, bool)
+        make_static_hook<modelinfo_hook>([this](modelinfo_hook::func_type CObjectData__Initialise, char* p, bool b)
+        {
+            this->has_model_info = true;
+            return CObjectData__Initialise(p, b);
+        });
+#else
         using modelinfo_hook =  function_hooker<0x5B925F, void(const char*)>;
         make_static_hook<modelinfo_hook>([this](modelinfo_hook::func_type CObjectData__Initialise, const char* p)
         {
             this->has_model_info = true;
             return CObjectData__Initialise(p);
         });
+#endif
 
         // Hook after the loading screen to write a readme cache
         using initialise_hook = injector::function_hooker<0x748CFB, void()>;

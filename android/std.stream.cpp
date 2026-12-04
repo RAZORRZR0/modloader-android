@@ -1,0 +1,438 @@
+// std.stream for GTA SA Android 2.11: replaces streamed resources (dff, col, ifp, ipl, rrr, scm, nodes .dat)
+// with the ones dropped in mod folders, and loose ped.ifp. Same files accepted as upstream's std.stream.
+//
+// Upstream replaces the PC CdStream thread with x86 patches; Android has its own (OS_File*) thread, so instead:
+// every mod stream file is packed into one IMG (VER2) under modloader/.data/cache, which is registered as a game
+// image and has its directory read *before* the game's own. CStreaming::LoadCdDirectory keeps the first entry
+// it sees for a name (GetCdPosnAndSize != 0 -> skip), exactly as on PC, so the mod entries win and the game's
+// own stream thread reads them like any other model.
+#include <stdinc.hpp>
+#include <ml_hook.hpp>
+#include <ml_android.h>
+#include <fnmatch.h>
+#include <sys/stat.h>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
+#include "txd_convert.hpp"
+using namespace modloader;
+
+namespace
+{
+    const char kImgGamePath[] = "MLSTREAM.IMG";     // what the game opens (ms_files names hold < 40 chars)
+    const size_t kSector = 2048;
+
+    struct entry { const modloader::file* file; uint32_t offset = 0, size = 0; std::string imgsrc; };
+
+    std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+
+    std::map<std::string, entry> g_entries;         // lowercase name in the IMG -> source
+    const modloader::file* g_pedifp = nullptr;
+    std::string g_imgpath;                          // absolute path of the built IMG
+    int g_imgslot = -1;
+    bool g_loaded_mine = false;
+
+    void (*LoadCdDirectory_orig)(const char*, int);
+
+    // ---- textures ----
+    // Android has no streamed TXDs (CTxdStore::LoadTxd is a stub): textures come from TextureDatabaseRuntime by name.
+    // Its LoadFullTexture(index) already has a PNG branch (taken when the database has no .dat file, field +0xa0 == 0):
+    // GetPNGFilename(name) -> TextureDatabaseEntry::LoadPNG(path). A mod's <texture>.png takes that branch, and so do
+    // the textures of a PC .txd, converted to PNGs once (cached under modloader/.data/cache/txd).
+    struct tex_src
+    {
+        const modloader::file* owner;   // the .png or .txd in the mod
+        std::string relpath;            // png to load, relative to the game root
+        std::string filename;           // its file name (what RW asks the file layer for)
+        std::string what;               // for the log
+    };
+    std::map<std::string, tex_src> g_textures;      // lowercase texture name -> png
+    std::shared_mutex g_tex_mutex;          // unique while +0xa0 is flipped for one load, shared otherwise
+    thread_local const tex_src* t_png;      // set while one of our textures loads on this thread
+    bool g_tex_layout_ok;
+    const size_t kRtHasDat = 0xa0, kRtEntries = 0x28, kEntrySize = 31;   // as LoadFullTexture/GetRWTexture use them
+    unsigned (*LoadFullTexture_orig)(void*, unsigned);
+    void (*GetPNGFilename_orig)(void*, char*, const char*);
+
+    // The offsets above come from 2.11's code; check LoadFullTexture still starts by testing `ldr w8, [x0, #0xa0]`.
+    bool check_tex_layout()
+    {
+        auto* code = ml::sym<uint32_t>("_ZN22TextureDatabaseRuntime15LoadFullTextureEj");
+        for (int i = 0; code && i < 24; ++i)
+            if (code[i] == 0xB940A008) return true;
+        return false;
+    }
+
+    unsigned LoadFullTexture_hook(void* self, unsigned index)
+    {
+        if (g_tex_layout_ok && !g_textures.empty())
+        {
+            const char* name = *(const char**)(*(char**)((char*)self + kRtEntries) + size_t(index) * kEntrySize);
+            auto it = name ? g_textures.find(lower(name)) : g_textures.end();
+            if (it != g_textures.end())
+            {
+                // RW's file layer opens only the file name (it strips directories): transform() maps it back to the mod file.
+                // LoadPNG doesn't check RtPNGImageRead's result: decode once here so a bad file falls back instead of crashing
+                static auto read_png = ml::sym<void*(const char*)>("_Z14RtPNGImageReadPKc");
+                static auto destroy  = ml::sym<int(void*)>("_Z14RwImageDestroyP7RwImage");
+                const tex_src& src = it->second;
+                t_png = &src;
+                void* img = (read_png && destroy) ? read_png(src.filename.c_str()) : nullptr;
+                t_png = nullptr;
+                if (img) destroy(img);
+                else plugin_ptr->Log("Warning: cannot load texture %s (not a readable PNG?).", src.what.c_str());
+                if (img)
+                {
+                    plugin_ptr->Log("Loading custom texture %s.", src.what.c_str());
+                    std::unique_lock lock(g_tex_mutex);
+                    int& has_dat = *(int*)((char*)self + kRtHasDat);
+                    int saved = has_dat;
+                    has_dat = 0; t_png = &src;
+                    unsigned r = LoadFullTexture_orig(self, index);
+                    has_dat = saved; t_png = nullptr;
+                    return r;
+                }
+            }
+        }
+        std::shared_lock lock(g_tex_mutex);
+        return LoadFullTexture_orig(self, index);
+    }
+
+    void GetPNGFilename_hook(void* self, char* out, const char* name)
+    {
+        if (t_png) strcpy(out, t_png->filename.c_str());
+        else GetPNGFilename_orig(self, out, name);
+    }
+
+
+    bool better(const modloader::file* a, const modloader::file* b);
+
+    void mkdirs(const std::string& dir)   // mkdir -p (MakeSureDirectoryExistA creates only the last level)
+    {
+        for (size_t i = dir.find('/', 1); i != std::string::npos; i = dir.find('/', i + 1))
+            mkdir(dir.substr(0, i).c_str(), 0777);
+        mkdir(dir.c_str(), 0777);
+    }
+
+    void add_texture(const std::string& name, tex_src src)
+    {
+        std::string key = lower(name);
+        auto it = g_textures.find(key);
+        if (it == g_textures.end() || better(src.owner, it->second.owner)) g_textures[key] = std::move(src);
+    }
+
+    // PC .txd -> one PNG per texture, converted once per (file, size, time) and cached.
+    // shortcut: stale cache folders of changed/removed .txd files are never deleted; prune if disk use matters.
+    void install_txd(const modloader::file& f)
+    {
+        char key[80];
+        snprintf(key, sizeof(key), "%08x-%llx-%llx", unsigned(modloader::hash(lower(f.filepath()))),
+                 (unsigned long long)f.size, (unsigned long long)f.time);
+        std::string rel = std::string("modloader/.data/cache/txd/") + key + "/";
+        std::string dir = std::string(plugin_ptr->loader->gamepath) + rel;
+        std::string list = dir + "textures.lst";
+        std::vector<std::pair<std::string, std::string>> names;     // texture name, png file name
+
+        if (FILE* l = fopen(list.c_str(), "rb"))
+        {
+            char line[256];
+            while (fgets(line, sizeof(line), l))
+                if (char* tab = strchr(line, '\t'))
+                {
+                    *tab = 0; tab[1 + strcspn(tab + 1, "\r\n")] = 0;
+                    names.emplace_back(line, tab + 1);
+                }
+            fclose(l);
+        }
+        else
+        {
+            std::vector<uint8_t> data;
+            if (FILE* in = fopen(ml_path(f.fullpath().c_str()).c_str(), "rb"))
+            {
+                data.resize(size_t(f.size));
+                data.resize(fread(data.data(), 1, data.size(), in));
+                fclose(in);
+            }
+            mkdirs(dir);
+            bool ok = txd::convert(data.data(), data.size(),
+                [&](txd::texture& t)
+                {
+                    std::string fn = t.name;
+                    for (auto& c : fn) if (!isalnum((unsigned char)c) && c != '_' && c != '-' && c != '.') c = '_';
+                    fn += ".png";
+                    if (txd::write_png(dir + fn, t)) names.emplace_back(t.name, fn);
+                    else plugin_ptr->Log("Warning: could not write \"%s%s\".", dir.c_str(), fn.c_str());
+                },
+                [&](const std::string& name, const std::string& why)
+                { plugin_ptr->Log("Warning: \"%s\": texture \"%s\" skipped: %s.", f.filedir(), name.c_str(), why.c_str()); });
+            if (!ok) plugin_ptr->Log("Warning: \"%s\" is not a texture dictionary.", f.filedir());
+            std::string tmp = list + ".tmp";
+            if (FILE* l = fopen(tmp.c_str(), "wb"))
+            {
+                for (auto& [n, fn] : names) fprintf(l, "%s\t%s\n", n.c_str(), fn.c_str());
+                if (fclose(l) == 0) rename(tmp.c_str(), list.c_str());
+            }
+            plugin_ptr->Log("Converted \"%s\": %zu textures.", f.filedir(), names.size());
+        }
+        for (auto& [n, fn] : names)
+            add_texture(n, tex_src{ &f, rel + fn, fn, "\"" + n + "\" from \"" + std::string(f.filedir()) + "\"" });
+    }
+
+    // Same acceptance rules as upstream std.stream (GetBehaviour)
+    bool accepts(const modloader::file& f)
+    {
+        const char* ext = f.filext();
+        if (!_stricmp(ext, "dff") || !_stricmp(ext, "col") || !_stricmp(ext, "ifp")) return true;
+        bool in_img_folder = !_stricmp(GetFileExtension(GetPathComponentBack<char>(f.filedir(), 2)).c_str(), "img");
+        if (!_stricmp(ext, "scm")) return fnmatch("main*.scm", f.filename(), FNM_CASEFOLD) != 0;   // main.scm is std.scm's
+        if (!_stricmp(ext, "rrr")) { int n; return in_img_folder || sscanf(f.filename(), "carrec%d", &n) == 1; }
+        if (!_stricmp(ext, "dat")) return in_img_folder && !fnmatch("nodes*.dat", f.filename(), FNM_CASEFOLD);
+        if (!_stricmp(ext, "ipl"))
+        {
+            char magic[4] = {};
+            if (FILE* fp = fopen(f.fullpath().c_str(), "rb")) { fread(magic, 4, 1, fp); fclose(fp); }
+            return !memcmp(magic, "bnry", 4);
+        }
+        return false;
+    }
+
+    bool better(const modloader::file* a, const modloader::file* b)   // does a override b?
+    {
+        return !b || a->parent->priority >= b->parent->priority;
+    }
+
+    // Reads the directory of a mod's .img and adds its entries (loose files of the same priority still win)
+    void add_img_entries(const modloader::file& f)
+    {
+        std::string path = f.fullpath();
+        FILE* fp = fopen(path.c_str(), "rb");
+        if (!fp) return;
+        char magic[4]; uint32_t n = 0;
+        if (fread(magic, 4, 1, fp) == 1 && !memcmp(magic, "VER2", 4) && fread(&n, 4, 1, fp) == 1)
+        {
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                struct { uint32_t off; uint16_t stream, archive; char name[24]; } d;
+                if (fread(&d, sizeof(d), 1, fp) != 1) break;
+                d.name[23] = 0;
+                std::string key = lower(d.name);
+                auto it = g_entries.find(key);
+                if (it != g_entries.end())
+                {
+                    auto* o = it->second.file;
+                    if (it->second.imgsrc.empty() ? o->parent->priority >= f.parent->priority : !better(&f, o)) continue;
+                }
+                entry e{ &f, d.off, uint32_t(d.archive ? d.archive : d.stream), path };
+                g_entries[key] = e;
+            }
+        }
+        else plugin_ptr->Log("Warning: \"%s\" is not a VER2 IMG, ignored.", f.filedir());
+        fclose(fp);
+    }
+
+    // Builds the IMG, or reuses the one from the previous run when no source changed. Returns false on failure.
+    bool build_img()
+    {
+        std::string dir = std::string(plugin_ptr->loader->gamepath) + "modloader/.data/cache/";
+        MakeSureDirectoryExistA(dir.c_str());
+        g_imgpath = dir + "stream.img";
+
+        std::string key;
+        for (auto& [name, e] : g_entries)
+            key += name + "|" + (e.imgsrc.empty() ? e.file->fullpath() : e.imgsrc) + "|" + std::to_string(e.file->size)
+                 + "|" + std::to_string(e.file->time) + "|" + std::to_string(e.offset) + "\n";
+        std::string keypath = dir + "stream.key", old;
+        if (FILE* k = fopen(keypath.c_str(), "rb"))
+        {
+            char buf[4096]; size_t r;
+            while ((r = fread(buf, 1, sizeof(buf), k)) > 0) old.append(buf, r);
+            fclose(k);
+        }
+        struct stat st;
+        if (old == key && stat(g_imgpath.c_str(), &st) == 0) return true;
+
+        std::string tmp = g_imgpath + ".tmp";
+        FILE* out = fopen(tmp.c_str(), "wb");
+        if (!out) { plugin_ptr->Log("Error: cannot write \"%s\".", tmp.c_str()); return false; }
+
+        uint32_t n = (uint32_t)g_entries.size();
+        uint32_t sector = uint32_t((8 + 32 * size_t(n) + kSector - 1) / kSector);
+        std::vector<char> dirbuf(size_t(sector) * kSector, 0);
+        memcpy(dirbuf.data(), "VER2", 4); memcpy(dirbuf.data() + 4, &n, 4);
+
+        // First pass: directory; second: data. Sizes in sectors.
+        std::vector<std::pair<const std::string*, entry*>> list;
+        size_t i = 0;
+        for (auto& [name, e] : g_entries)
+        {
+            uint32_t sectors = e.imgsrc.empty() ? uint32_t((e.file->size + kSector - 1) / kSector) : e.size;
+            if (sectors > 0xFFFF) { plugin_ptr->Log("Warning: \"%s\" is too big for an IMG entry.", name.c_str()); sectors = 0; }
+            char* d = dirbuf.data() + 8 + 32 * i++;
+            uint16_t s16 = (uint16_t)sectors, zero = 0;
+            memcpy(d, &sector, 4); memcpy(d + 4, &s16, 2); memcpy(d + 6, &zero, 2);
+            strncpy(d + 8, name.c_str(), 23);
+            sector += sectors;
+            list.emplace_back(&name, &e);
+        }
+        bool ok = fwrite(dirbuf.data(), 1, dirbuf.size(), out) == dirbuf.size();
+
+        std::vector<char> buf;
+        for (auto& [name, e] : list)
+        {
+            size_t bytes = e->imgsrc.empty() ? size_t(e->file->size) : size_t(e->size) * kSector;
+            size_t padded = (bytes + kSector - 1) / kSector * kSector;
+            if (padded > 0xFFFF * kSector) continue;
+            buf.assign(padded, 0);
+            FILE* in = fopen(e->imgsrc.empty() ? e->file->fullpath().c_str() : e->imgsrc.c_str(), "rb");
+            if (in)
+            {
+                if (!e->imgsrc.empty()) fseek(in, long(e->offset) * kSector, SEEK_SET);
+                if (fread(buf.data(), 1, bytes, in) != bytes) plugin_ptr->Log("Warning: short read of \"%s\".", name->c_str());
+                fclose(in);
+            }
+            else plugin_ptr->Log("Warning: cannot read \"%s\".", name->c_str());
+            ok = ok && fwrite(buf.data(), 1, padded, out) == padded;
+        }
+        ok = (fclose(out) == 0) && ok;
+        if (!ok || rename(tmp.c_str(), g_imgpath.c_str()) != 0)
+        {
+            plugin_ptr->Log("Error: failed to build \"%s\".", g_imgpath.c_str());
+            remove(tmp.c_str());
+            return false;
+        }
+        if (FILE* k = fopen(keypath.c_str(), "wb")) { fwrite(key.data(), 1, key.size(), k); fclose(k); }
+        plugin_ptr->Log("Built stream image with %u entries.", n);
+        return true;
+    }
+
+    const char* transform(void*, const char* path)
+    {
+        if (t_png)
+        {
+            const char* base = strrchr(path, '/'); base = base ? base + 1 : path;
+            if (!strcasecmp(base, t_png->filename.c_str())) return t_png->relpath.c_str();   // relative to the game root
+        }
+        size_t len = strlen(path), n = sizeof(kImgGamePath) - 1;
+        if (!g_imgpath.empty() && len >= n && !strcasecmp(path + len - n, kImgGamePath))
+            return g_imgpath.c_str();
+        if (g_pedifp && !strcasecmp(path, "anim/ped.ifp"))
+        {
+            static thread_local std::string p;
+            return (p = g_pedifp->fullpath()).c_str();
+        }
+        return nullptr;
+    }
+
+    // ms_files: 8 entries of { char name[40]; bool load; ...; int handle } (0x30 bytes), as on PC
+    int find_slot(const char* name)
+    {
+        auto* files = ml::sym<char>("_ZN10CStreaming8ms_filesE");
+        for (int i = 0; files && i < 8; ++i)
+            if (!strcasecmp(files + i * 0x30, name)) return i;
+        return -1;
+    }
+
+    // CStreaming::Init2 inlines the all-images loop (LoadCdDirectory()), so the per-image call drives everything:
+    // slot 0 starts a pass; register our image then and read its directory before the game's first one.
+    void prepare_pass()
+    {
+        g_loaded_mine = false;
+        if (g_entries.empty() || !build_img()) return;
+        g_imgslot = find_slot(kImgGamePath);
+        if (g_imgslot < 0)
+        {
+            if (auto add = ml::sym<int(const char*, bool)>("_ZN10CStreaming14AddImageToListEPKcb")) add(kImgGamePath, true);
+            g_imgslot = find_slot(kImgGamePath);
+            if (g_imgslot < 0) plugin_ptr->Log("Error: no free game image slot for the stream image.");
+        }
+    }
+
+    void LoadCdDirectory_hook(const char* name, int slot)
+    {
+        if (slot == 0) prepare_pass();
+        if (g_imgslot >= 0 && slot == g_imgslot) return;            // already read first, below
+        if (g_imgslot >= 0 && !g_loaded_mine)
+        {
+            g_loaded_mine = true;
+            LoadCdDirectory_orig(kImgGamePath, g_imgslot);
+            plugin_ptr->Log("Read stream image directory (game image slot %d).", g_imgslot);
+        }
+        LoadCdDirectory_orig(name, slot);
+    }
+}
+
+class StreamPlugin : public modloader::basic_plugin
+{
+    public:
+        const info& GetInfo()
+        {
+            static const char* extable[] = { "img", "dff", "col", "ipl", "dat", "ifp", "rrr", "scm", "txd", "png", 0 };
+            static const info xinfo      = { "std.stream", get_version_by_date(), "LINK/2012", 52, extable };
+            return xinfo;
+        }
+
+        bool OnStartup()
+        {
+            ml_add_open_transform(&transform, nullptr);
+            g_tex_layout_ok = check_tex_layout();
+            if (!g_tex_layout_ok) Log("Warning: unexpected TextureDatabaseRuntime layout; texture replacement disabled.");
+            else if (!ml::hook("_ZN22TextureDatabaseRuntime15LoadFullTextureEj", &LoadFullTexture_hook, &LoadFullTexture_orig)
+                  || !ml::hook("_ZN15TextureDatabase14GetPNGFilenameEPcPKc", &GetPNGFilename_hook, &GetPNGFilename_orig))
+                g_tex_layout_ok = false, Log("Warning: could not hook the texture database; texture replacement disabled.");
+            return ml::hook("_ZN10CStreaming15LoadCdDirectoryEPKci", &LoadCdDirectory_hook, &LoadCdDirectory_orig);
+        }
+
+        bool OnShutdown() { ml_remove_open_transform(&transform, nullptr); return true; }
+
+        int GetBehaviour(modloader::file& f)
+        {
+            if (f.is_dir()) return MODLOADER_BEHAVIOUR_NO;
+            if (f.is_ext("img") || f.is_ext("png") || f.is_ext("txd") || (!_stricmp(f.filename(), "ped.ifp") && !_stricmp(GetPathComponentBack<char>(f.filedir(), 2).c_str(), "anim"))
+                || accepts(f))
+            {
+                f.behaviour = f.hash;
+                return MODLOADER_BEHAVIOUR_YES;
+            }
+            return MODLOADER_BEHAVIOUR_NO;
+        }
+
+        bool InstallFile(const modloader::file& f)
+        {
+            if (plugin_ptr->loader->has_game_started)
+            {
+                Log("Warning: \"%s\" needs a game restart to take effect.", f.filedir());   // shortcut: no hot reload
+            }
+            if (f.is_ext("img")) { add_img_entries(f); return true; }
+            if (f.is_ext("txd")) { install_txd(f); return true; }
+            if (f.is_ext("png"))
+            {
+                std::string name = f.filename(); name.resize(name.size() - 4);
+                add_texture(name, tex_src{ &f, f.filepath(), f.filename(), "\"" + std::string(f.filedir()) + "\"" });
+                return true;
+            }
+            if (!_stricmp(f.filename(), "ped.ifp") && !_stricmp(GetPathComponentBack<char>(f.filedir(), 2).c_str(), "anim"))
+            {
+                if (better(&f, g_pedifp)) g_pedifp = &f;
+                return true;
+            }
+            std::string key = lower(f.filename());
+            if (key.size() > 23) { Log("Warning: \"%s\": name longer than 23 characters, ignored.", f.filedir()); return false; }
+            auto it = g_entries.find(key);
+            if (it == g_entries.end() || better(&f, it->second.file)) g_entries[key] = entry{ &f };
+            return true;
+        }
+
+        bool ReinstallFile(const modloader::file& f) { return true; }   // rebuilt from sizes/times at the next start
+        bool UninstallFile(const modloader::file& f)
+        {
+            for (auto it = g_entries.begin(); it != g_entries.end();)
+                it = it->second.file == &f ? g_entries.erase(it) : std::next(it);
+            if (g_pedifp == &f) g_pedifp = nullptr;
+            for (auto it = g_textures.begin(); it != g_textures.end();)
+                it = it->second.owner == &f ? g_textures.erase(it) : std::next(it);
+            return true;
+        }
+} stream_plugin;
+
+REGISTER_ML_PLUGIN(::stream_plugin);

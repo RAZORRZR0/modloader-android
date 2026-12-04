@@ -1,0 +1,3 @@
+#pragma once
+#define BOOST_LITTLE_ENDIAN 1
+#define BOOST_ENDIAN_LITTLE_BYTE 1

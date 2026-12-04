@@ -7,4 +7,5 @@ EnablePlugins     = true        ; Enables/disables plugins from "modloader/.data
 EnableLog         = true        ; Enables/disables logging. Logging is useful to find bugs or know what's going on, but it slow downs the game, so disable it if you don't care about logs
 ImmediateFlushLog = true        ; Enables/disables immediate flushing to the disk from the log file. Disabling this increases performance when logging is enabled but decreases logging usefulness
 MaxLogSize        = 5242880     ; Maximum size of the modloader.log file in bytes, if this size is reached the file is truncated.
+LogFileOpens      = false       ; (Android) Logs every file the game opens, and which mod file replaced it
 AutoRefresh       = true        ; Mod Loader detects changes in modloader/ directory automatically and refreshes the mods

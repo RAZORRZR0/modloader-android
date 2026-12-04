@@ -48,6 +48,7 @@ enum class KeyDef : uint8_t {
     Begin, Data, End
 };
 
+} // android: enum_map is global, its specialization must be too
 template<>
 struct enum_map<ShoppingSection>
 {
@@ -60,7 +61,10 @@ struct enum_map<ShoppingSection>
         return xmap;
     }
 };
+namespace {
 
+
+} // android: enum_map is global, its specialization must be too
 template<>
 struct enum_map<TypeOrItem>
 {
@@ -73,6 +77,8 @@ struct enum_map<TypeOrItem>
         return xmap;
     }
 };
+namespace {
+
 
 
 //

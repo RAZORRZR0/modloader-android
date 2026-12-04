@@ -457,7 +457,7 @@ class DataPlugin : public modloader::basic_plugin
                     {
                         // yay we have found a merger for it, remember about it universe!
                         auto merger_hash  = GetMergerHash<StoreType>();
-                        if(auto* linenum = get<size_t>(&ref))
+                        if(auto* linenum = get<uint32_t>(&ref))   /* android: the variant holds uint32_t; size_t is 64-bit here */
                         {
                             // it seems it's the first time we read this line (and we already know it's handler!)
                             this->LogAboutReadmeLine<StoreType>(file, line, *linenum);
@@ -479,7 +479,7 @@ class DataPlugin : public modloader::basic_plugin
                     else
                     {
                         // if it's the first time we read this line, register it, otherwise no need it's already registered
-                        if(auto* linenum = get<size_t>(&ref))
+                        if(auto* linenum = get<uint32_t>(&ref))   /* android: the variant holds uint32_t; size_t is 64-bit here */
                         {
                             this->LogAboutReadmeLine(file, line, *linenum);
                             this->AddReadmeData(file, nothing, line, *linenum, typeid(void));
@@ -584,7 +584,12 @@ class DataPlugin : public modloader::basic_plugin
                 caching_stream<StoreType> cs(fsfile, unique);
                 
                 // Add data files we'll work on to the caching stream
+#ifdef __ANDROID__
+                // android: the stock file is inside the APK; merge against an extracted copy of it
+                if(const char* stock = ml_original_file(file.c_str())) cs.AddFile(stock, true);
+#else
                 cs.AddFile(file.c_str(), true);
+#endif
                 cs.AddReadmeData(std::move(readme_data));
                 for(auto it = range.first; it != range.second; ++it)
                 {
@@ -639,7 +644,7 @@ class DataPlugin : public modloader::basic_plugin
 
                 // Merge all the stored data into a single data file
                 cs.MakeReadmeStore();
-                if(gta3::merge_to_file<store_type>(cs.FullPath().c_str(), cs.StoreList().begin(), cs.StoreList().end(), traits_type::domflags_fn()))
+                if(gta3::merge_to_file<store_type>(cs.FullPath().c_str(), cs.StoreList().begin(), cs.StoreList().end(), typename traits_type::domflags_fn()))   /* android: typename */
                 {
                     if(allow_listing) cache.WriteCachedStore_Listing(cs);
                     return cs.Path();
@@ -693,7 +698,7 @@ class DataPlugin : public modloader::basic_plugin
             maybe_type operator()(const boost::any& some_store) const
             {
                  if(some_store.type() == typeid(StoreType))
-                    return std::make_pair(&ref.file, std::make_pair(ref.line_number, std::cref(*boost::any_cast<StoreType>(&some_store))));
+                    return maybe_type(typename maybe_type::value_type(&ref.file, std::make_pair(uint32_t(ref.line_number), std::cref(*boost::any_cast<StoreType>(&some_store)))));   // android: explicit conversion
                 return nothing;
             }
 
@@ -858,7 +863,7 @@ static const auto reinstall_since_load  = modloader::file_overrider::params(true
 inline std::string find_gta_path(std::string path)
 {
     using namespace modloader;
-    static const auto data = MakeSureStringIsDirectory(NormalizePath("data/"));
+    static const auto data = NormalizePath("data/") + cNormalizedSlash;   // android: normalized form ("data\\"); no rvalue to non-const ref
     return GetProperlyPath(std::move(path), data.c_str());
 }
 

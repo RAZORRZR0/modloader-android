@@ -191,7 +191,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
                 {
                     weapon_store_sa store;
                     if(store.insert(section, line))
-                        return store;
+                        return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
                 }
             }
 
@@ -215,7 +215,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
             {
                 weapon_store_3vc store;
                 if(store.insert(nullptr, line))
-                    return store;
+                    return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
             }
             return nothing;
         });

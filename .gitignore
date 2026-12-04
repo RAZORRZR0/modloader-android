@@ -245,3 +245,6 @@ UpgradeLog*.htm
 FakesAssemblies/
 
 
+
+# Android port
+/tools/debug.keystore

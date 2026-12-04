@@ -5,6 +5,9 @@
  */
 #include <stdinc.hpp>
 #include "loader.hpp"
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 // Not thread-safe
 static FILE* logfile = 0;
@@ -90,11 +93,18 @@ void Loader::Log(const char* msg, ...)
  */
 void Loader::vLog(const char* msg, va_list va)
 {
+#ifdef __ANDROID__
+    { va_list vc; va_copy(vc, va); __android_log_vprint(ANDROID_LOG_INFO, "modloader", msg, vc); va_end(vc); }
+#endif
     if(logfile)
     {
         loader.numBytesInLog += vfprintf(logfile, msg, va) + 2;
         fputc('\n', logfile);
+#ifdef __ANDROID__
+        fflush(logfile);   // android: apps are killed, not exited; an unflushed log is lost
+#else
         if(loader.bImmediateFlush) fflush(logfile);
+#endif
 
         // Truncate log if it's too big
         if(loader.numBytesInLog >= loader.maxBytesInLog)

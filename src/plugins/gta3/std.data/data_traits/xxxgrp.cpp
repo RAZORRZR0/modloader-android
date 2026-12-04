@@ -67,7 +67,7 @@ struct xxxgrp_traits : public data_traits
             // Builds the new container, which contains a single model instead of the set of models
             std::for_each(store.container().begin(), store.container().end(), [&](StoreType::pair_type& pair)
             {
-                auto& vec = *get<std::vector<modelname>>(&pair.second.get<0>());
+                auto& vec = *get<std::vector<modelname>>(&pair.second.template get<0>());
                 for(auto& model : vec)
                 {
                     // the key will make the vector unique, no need to do a find.
@@ -93,7 +93,7 @@ struct xxxgrp_traits : public data_traits
         {
             std::for_each(list.begin(), list.end(), [&](MergedList::value_type& pair)
             {
-                auto& model = get(*get<udata<modelname>>(&pair.second.get().get<0>()));
+                auto& model = get(*get<udata<modelname>>(&pair.second.get().template get<0>()));
                 auto key = key_type(pair.first.get().first, 0);
 
                 // If the key still doesn't exist, make it to be have it's mapped type to be a set of models

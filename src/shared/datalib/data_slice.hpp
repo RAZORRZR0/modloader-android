@@ -413,7 +413,7 @@ class data_slice : public data_slice_base
             {
                 if(self.used[Integral::value])
                 {
-                    perform_print<Integral::value, TypeWr::type>(value);
+                    perform_print<Integral::value, typename TypeWr::type>(value);   // android: typename
                 }
                 return !!stream;
             }
@@ -523,13 +523,13 @@ class data_slice : public data_slice_base
 // CXX14 HELP-ME
 
 template<size_t I, class ...Types> inline
-auto get(data_slice<Types...>& data) -> decltype(std::declval<data_slice<Types...>&>().get<I>())
+auto get(data_slice<Types...>& data) -> decltype(std::declval<data_slice<Types...>&>().template get<I>())
 {
-    return data.get<I>();
+    return data.template get<I>();
 }
 
 template<size_t I, class ...Types> inline
-auto get(const data_slice<Types...>& data) -> std::add_const_t<decltype(get<I>(std::declval<data_slice<Types...>&>()))>
+auto get(const data_slice<Types...>& data) -> std::add_const_t<decltype(std::declval<data_slice<Types...>&>().template get<I>())>   // android: clang recursed into this overload
 {
     return get<I>(const_cast<data_slice<Types...>&>(data));
 }

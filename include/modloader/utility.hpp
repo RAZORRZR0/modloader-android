@@ -115,7 +115,11 @@ namespace modloader
             std::string GetCacheDir(const std::string& at, bool fullpath = true)
             {
                 auto result = GetCachePath(at, fullpath);
+#ifdef __ANDROID__
+                result.push_back(cDirSlash);    // android: a real file system path, opened with plain streams
+#else
                 result.push_back(cNormalizedSlash);
+#endif
                 return result;
             }
 

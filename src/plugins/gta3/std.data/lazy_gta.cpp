@@ -40,6 +40,7 @@ using lazydata = std::multimap<LineType, std::string>;
 static lazydata entries;
 
 
+#ifndef __ANDROID__   // android: these patch x86 code inside LoadLevel; see the Android LazyGtaDatPatch below
 /*
  *  FixLoadingScreen
  *      Fixes the loading bar flickering when we remove (or even add more?) entries
@@ -152,6 +153,8 @@ static void PreLoadLevel(std::function<void(const char*)> LoadLevel, const char*
 }
 
 
+#endif
+
 /*
  *  ProcessGtaDatEntries
  *      This function looks at the entries we have preloaded from gtadat and checks if any of our files in DataPlugin filesystem
@@ -232,6 +235,56 @@ void ProcessGtaDatEntries()
  *      Call this to apply the patch this file is related to.
  *      No harm at all will be caused if this patch is not performed.
  */
+#ifdef __ANDROID__
+// android: PC fed LoadLevel its lines through call-site patches. Here the exported CFileLoader::LoadLevel is hooked:
+// read the level file's entries ourselves, through the game's own NvFOpen so mod overrides and merges apply,
+// let ProcessGtaDatEntries move loose IDE/IPL files to the path gta.dat expects, then run the game's LoadLevel as is.
+// shortcut: PC's loading-bar count fix (FixLoadingScreen) writes x86 code, so it is skipped; the bar may run short/long.
+static void CollectLevelEntries(const char* filename)
+{
+    static auto NvFOpen  = ml::sym<void*(const char*)>("_Z7NvFOpenPKc");
+    static auto NvFGets  = ml::sym<char*(char*, int, void*)>("_Z7NvFGetsPciPv");
+    static auto NvFClose = ml::sym<void(void*)>("_Z8NvFClosePv");
+    plugin_ptr->Log("Preloading level file \"%s\"", filename);
+
+    void* f = (NvFOpen && NvFGets && NvFClose) ? NvFOpen(filename) : nullptr;
+    if(!f) return;
+    char buf[512];
+    while(char* line = NvFGets(buf, sizeof(buf), f))
+    {
+        while(*line == ' ' || *line == '\t') ++line;
+        line[strcspn(line, "\r\n")] = 0;
+        if(line[0] == '#' || line[0] == 0) continue;
+
+        auto it = std::find_if(std::begin(LineTypeAssoc), std::end(LineTypeAssoc), [&](const lazydata::value_type& pair) {
+            return strncmp(pair.second.data(), line, pair.second.length()) == 0;
+        });
+        if(it == std::end(LineTypeAssoc)) continue;
+        if(it->first == LineType::EXIT) break;
+
+        auto skip = it->second.length() + (it->first == LineType::COLFILE? 3 : 1);
+        if(strlen(line) > skip) entries.emplace(it->first, modloader::NormalizePath(std::string(line + skip)));
+    }
+    NvFClose(f);
+}
+
+void LazyGtaDatPatch()
+{
+    using loadlevel_hook = function_hooker<0x5B9030, void(const char*)>;   // CFileLoader::LoadLevel
+    make_static_hook<loadlevel_hook>([](loadlevel_hook::func_type LoadLevel, const char* filename)
+    {
+        CollectLevelEntries(filename);
+        std::string name = filename;
+        if(GetPathComponentBack(modloader::NormalizePath(name)) == "gta.dat")   // default.dat comes first, then gta.dat
+        {
+            plugin_ptr->Log("Checking level entries against mod files...");
+            ProcessGtaDatEntries();
+            entries.clear();
+        }
+        return LoadLevel(filename);
+    });
+}
+#else
 void LazyGtaDatPatch()
 {
     /// TODO VC III
@@ -247,3 +300,5 @@ void LazyGtaDatPatch()
         return PerformLoadLevel(LoadLevel);
     });
 }
+#endif
+

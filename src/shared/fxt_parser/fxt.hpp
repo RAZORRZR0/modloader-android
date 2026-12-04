@@ -14,6 +14,9 @@
  *
  */
 #pragma once
+#ifdef __ANDROID__
+#include <fxt_android.hpp>   // android: CText::Get hooked by symbol name
+#else
 #include <modloader/util/injector.hpp>
 #include <map>
 #include <vector>
@@ -258,3 +261,4 @@ namespace injector
     };
 
 }
+#endif // __ANDROID__

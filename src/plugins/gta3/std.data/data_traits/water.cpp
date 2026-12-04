@@ -32,7 +32,7 @@ static void set_xyz_detail(std::integral_constant<size_t, N>, std::array<xyz, N>
 template<size_t I, size_t N, class value_type>
 static void set_xyz_detail(std::integral_constant<size_t, I>, std::array<xyz, N>& pos, const value_type& data)
 {
-    pos[I] = make_xyz(const_cast<value_type&>(data).get<I>());
+    pos[I] = make_xyz(const_cast<value_type&>(data).template get<I>());
     return set_xyz_detail(std::integral_constant<size_t, I+1>(), pos, data);
 }
 

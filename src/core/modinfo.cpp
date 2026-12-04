@@ -41,6 +41,15 @@ void Loader::ModInformation::Scan()
 {
     static auto modloader_subfolder = NormalizePath("modloader");
     ::scoped_mldir xdir(this->path.c_str());
+#ifdef __ANDROID__
+    // android: a folder the game cannot enter (made by another app or by root) would leave the walk below running in
+    // the parent folder, picking up other mods' files. Skip it instead.
+    const bool cannot_enter = access(ml_path(GetMLDirPath(this->path.c_str()).c_str()).c_str(), R_OK | X_OK) != 0;
+    if(cannot_enter)
+        Log("\nWarning: cannot open mod folder \"%s\" (%s); skipping it. Check its permissions.", this->path.c_str(), strerror(errno));
+#else
+    const bool cannot_enter = false;
+#endif
     
     if(this->UpdateIgnoreStatus().IsIgnored())
         Log("\nIgnoring mod at \"%s\"", this->path.c_str());
@@ -52,7 +61,7 @@ void Loader::ModInformation::Scan()
     MarkStatus(this->files, Status::Removed);
 
     // Scan the directory checking out all files
-    bool fine = this->IsIgnored()? true : FilesWalk("", "*.*", true, [this](FileWalkInfo& file)
+    bool fine = (this->IsIgnored() || cannot_enter)? true : FilesWalk("", "*.*", true, [this](FileWalkInfo& file)   // android: cannot_enter
     {
         auto filename = NormalizePath(file.filename);
         auto filedir  = NormalizePath(file.filebuf);

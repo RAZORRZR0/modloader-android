@@ -5,7 +5,9 @@
  */
 #include <stdinc.hpp>
 #include "../data_traits.hpp"
+#ifndef __ANDROID__
 #include <traits/gta3/sa.hpp>
+#endif
 #include <interfaces/gta3/std.stream.hpp>
 using namespace modloader;
 using std::tuple;
@@ -18,6 +20,7 @@ enum class PathType : uint8_t {
     Ped, Car
 };
 
+} // android: enum_map is global, its specialization must be too
 template<>
 struct enum_map<PathType>
 {
@@ -30,6 +33,8 @@ struct enum_map<PathType>
         return xmap;
     }
 };
+namespace {
+
 
 } // anon namespace
 
@@ -337,7 +342,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
         {
             ide_store store;
             if(store.insert<ide_traits::cars_type>(line))
-                return store;
+                return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
         }
         return nothing;
     });
@@ -356,7 +361,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
             {
                 ide_store store;
                 if(store.insert<ide_traits::objs_type>(line))
-                    return store;
+                    return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
             }
             return nothing;
         });
@@ -378,7 +383,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
         {
             ide_store store;
             if(store.insert<ide_traits::peds_type>(line))
-                return store;
+                return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
         }
         return nothing;
     });
@@ -391,6 +396,10 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
  */
 static std::function<void()> MakeIdeReloader()
 {
+#ifdef __ANDROID__
+    // shortcut: in-game IDE refresh needs arm64 CModelInfo layouts and std.stream; IDE changes apply on the next game start
+    return [] { plugin_ptr->Log("IDE changes will apply after restarting the game."); };
+#else
     // TODO VC III
     assert(gvm.IsSA());
 
@@ -578,5 +587,6 @@ static std::function<void()> MakeIdeReloader()
 
         refresher->Release();
     };
+#endif
 }
 

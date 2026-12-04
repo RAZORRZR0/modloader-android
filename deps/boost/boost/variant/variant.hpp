@@ -2367,6 +2367,19 @@ public: // visitation support
         return this->internal_apply_visitor(invoker);
     }
 
+    // android (modloader port): MSVC bound temporary visitors to Visitor&; give clang the same
+    template <typename Visitor, typename = typename std::enable_if<!std::is_lvalue_reference<Visitor>::value>::type>
+    typename Visitor::result_type apply_visitor(Visitor&& visitor)
+    {
+        return this->apply_visitor(static_cast<Visitor&>(visitor));
+    }
+
+    template <typename Visitor, typename = typename std::enable_if<!std::is_lvalue_reference<Visitor>::value>::type>
+    typename Visitor::result_type apply_visitor(Visitor&& visitor) const
+    {
+        return this->apply_visitor(static_cast<Visitor&>(visitor));
+    }
+
 }; // class variant
 
 ///////////////////////////////////////////////////////////////////////////////

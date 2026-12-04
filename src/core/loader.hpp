@@ -141,8 +141,15 @@ class Loader : public modloader_t
 
                     //
                     this->identifier = NormalizePath(modulename);
+#ifdef __ANDROID__
+                    // android: "/data/app/.../lib/arm64/libstd.text.so" -> "std.text" (PC passes "std.text.dll")
+                    if(auto sl = identifier.rfind(cNormalizedSlash); sl != std::string::npos) this->identifier.erase(0, sl + 1);
+                    if(!this->identifier.compare(0, 3, "lib")) this->identifier.erase(0, 3);
+                    this->identifier.erase(identifier.length() - 3);    // Remove '.so' extension
+#else
                     std::replace(identifier.begin(), identifier.end(), cNormalizedSlash, '.');
                     this->identifier.erase(identifier.length() - 4);    // Remove '.dll' extension
+#endif
                     this->name = identifier.c_str();                    // Identifier and name are the same
 
                     // Override priority

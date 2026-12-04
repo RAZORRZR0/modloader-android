@@ -353,7 +353,7 @@ static auto MakeReadmeReader() -> std::function<maybe_readable<HandlingStoreType
         if(store.insert(traits_type::section_by_line(traits_type::sections(), line), line))
         {
             reading_from_readme = false;
-            return store;
+            return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
         }
         reading_from_readme = false;
         return nothing;
@@ -365,7 +365,11 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
 {
     auto ReloadHandling = []
     {
+#ifdef __ANDROID__
+        void* handlingData = ml::sym<void>("mod_HandlingManager");   // android: PC read this address out of an instruction
+#else
         void* handlingData = *mem_ptr(0x5BFA95 + 1).get<void*>();
+#endif
         injector::thiscall<void(void*)>::call<0x5BD830>(handlingData);
     };
 

@@ -38,6 +38,10 @@ void Loader::ReadBasicConfig()
                 this->vkRefresh = std::stoi(pair.second.data(), 0, 0);
             else if(!compare(pair.first, "AutoRefresh", false))
                 this->bAutoRefresh = to_bool(pair.second);
+#ifdef __ANDROID__
+            else if(!compare(pair.first, "LogFileOpens", false))
+                ml_set_fileopen_trace(to_bool(pair.second));     // android: log every file the game opens
+#endif
         }
     }
     else
@@ -60,6 +64,9 @@ void Loader::ReadBasicConfig()
      config["MaxLogSize"]           = std::to_string(maxBytesInLog);
      config["RefreshKey"]           = std::to_string(vkRefresh);
      config["AutoRefresh"]          = modloader::to_string(bAutoRefresh);
+#ifdef __ANDROID__
+     config["LogFileOpens"]         = modloader::to_string(ml_get_fileopen_trace());
+#endif
 
      // Log only about failure since we'll be saving every time a entry on the menu changes
      if(!ini.write_file(modloaderPath + basicConfig))

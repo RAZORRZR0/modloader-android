@@ -745,14 +745,14 @@ basic_icheckstream<CharT, Traits>& operator>>(basic_icheckstream<CharT, Traits>&
 template<class Traits> inline
 basic_icheckstream<char, Traits>& operator>>(basic_icheckstream<char, Traits>& is, const signed char& ch)
 {
-    const char c;   // needs this, we should not deference ch in any way, may be null
+    const char c = 0;   // android: clang rejects an uninitialized const. needs this, we should not deference ch in any way, may be null
     return (is >> c);
 }
 
 template<class Traits> inline
 basic_icheckstream<char, Traits>& operator>>(basic_icheckstream<char, Traits>& is, const unsigned char& ch)
 {
-    const char c;   // needs this, we should not deference ch in any way, may be null
+    const char c = 0;   // android: clang rejects an uninitialized const. needs this, we should not deference ch in any way, may be null
     return (is >> c);
 }
 

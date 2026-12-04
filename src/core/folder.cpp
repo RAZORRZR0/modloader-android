@@ -390,7 +390,7 @@ void Loader::FolderInformation::LoadConfigFromINI()
     {
         ::scoped_mldir xdir(loader.profilesPath.c_str());
         for(auto& filename : FilesWalk("", "*.ini", false))
-            ReadProfilesFromINI(modloader_ini(filename.data()), filename);
+            { modloader_ini pini(filename.data()); ReadProfilesFromINI(pini, filename); }   // android: no temp-to-ref binding outside MSVC
     }
     else
         Log("Warning: Failed to access \".profiles/\" directory.");
@@ -423,7 +423,7 @@ void Loader::FolderInformation::SaveConfigForINI()
     // Save all the profiles
     for(auto& profile : this->profiles)
     {
-        auto& generator = profile.GetGenerator();
+        const auto& generator = profile.GetGenerator();   // android: returns by value
 
         if(generator.empty())
         {

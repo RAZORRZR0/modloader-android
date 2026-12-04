@@ -189,8 +189,8 @@ struct gtadat_traits : public data_traits
         for(auto it = store.container().begin(); it != store.container().end(); ++it)
         {
             value_type data;
-            uint32_t index = index_for_path(get<std::string>(it->second.get_slice<dtype>().get<0>()));
-            uint32_t level = it->second.get_slice<dtype>().get<1>();
+            uint32_t index = index_for_path(get<std::string>(it->second.template get_slice<dtype>().template get<0>()));
+            uint32_t level = it->second.template get_slice<dtype>().template get<1>();
             key_type key = key_from_value(setup_data_value(data, it->second.section(), index, level));
             newcontainer.emplace(std::move(key), std::move(data));
         }
@@ -349,7 +349,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
             gtadat_store store;
             store.traits().setup_for_readme();
             if(store.insert(gtadat_store::section_by_line(gtadat_store::sections(), line), line))
-                return store;
+                return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
         }
         return nothing;
     });

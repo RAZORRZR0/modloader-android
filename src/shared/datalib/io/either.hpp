@@ -153,7 +153,7 @@ basic_icheckstream<CharT, Traits>& operator>>(basic_icheckstream<CharT, Traits>&
 template<class CharT, class Traits, class ...Args> inline
 basic_imemstream<CharT, Traits>& operator>>(basic_imemstream<CharT, Traits>& is, either<Args...>& either)
 {
-    basic_imemstream<CharT, Traits>::sentry xsentry(is);
+    typename basic_imemstream<CharT, Traits>::sentry xsentry(is);   // android: typename
     if(xsentry)
     {
         int type_index = -1;

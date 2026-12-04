@@ -58,7 +58,7 @@ class block_reader
         block_reader(std::istream& is) : is(is)
         {
             is.read((char*)&blocksize, sizeof(blocksize));
-            skipper = is.tellg() + blocksize;
+            skipper = is.tellg() + std::streamoff(blocksize);   // android: libc++ fpos + long is ambiguous
         }
 
         // Goes to the end of the current block

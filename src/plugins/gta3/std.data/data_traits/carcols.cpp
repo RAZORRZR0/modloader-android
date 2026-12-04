@@ -143,12 +143,12 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
                     if(match[2].length())
                     {
                         store.insert<carcols_traits::car_type>(line);
-                        return store;
+                        return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
                     }
                     else if(gvm.IsSA() && match[3].length())
                     {
                         store.insert<carcols_traits::car4_type>(line);
-                        return store;
+                        return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
                     }
                     return nothing;
                 }

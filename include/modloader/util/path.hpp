@@ -27,6 +27,11 @@ namespace modloader
 {
     static const char* szNullFile = "NUL";          // "/dev/null" on POSIX systems
     static const char cNormalizedSlash = '\\';      // The slash used in the normalized path
+#ifdef __ANDROID__
+    static const char cDirSlash = '/';              // android: slash appended to real directory paths (fopen sees them)
+#else
+    static const char cDirSlash = cNormalizedSlash;
+#endif
     
     // Information output by FilesWalk function
     struct FileWalkInfo
@@ -95,11 +100,11 @@ namespace modloader
     {
         if(dir.empty())
         {
-            if(touchEmpty) dir = ".\\";
+            if(touchEmpty) dir = std::string(".") + cDirSlash;
         }
-        else if(dir.back() != cNormalizedSlash)
+        else if(dir.back() != '/' && dir.back() != '\\')
         {
-            dir.push_back(cNormalizedSlash);
+            dir.push_back(cDirSlash);
         }
         return dir;
     }
@@ -380,8 +385,8 @@ namespace modloader
                 CHAR szToFile[MAX_PATH], szFromFile[MAX_PATH];
                 const char* pPath = file.filename;
                 
-                sprintf(szToFile, "%s\\%s", szTo, pPath);
-                sprintf(szFromFile, "%s\\%s", szFrom, pPath);
+                sprintf(szToFile, "%s/%s", szTo, pPath);   // android: "/" also works on Windows
+                sprintf(szFromFile, "%s/%s", szFrom, pPath);
 
                 if(file.is_dir) // Call myself again for recursion
                     CopyDirectoryA(szFromFile, szToFile);
@@ -410,7 +415,7 @@ namespace modloader
             CHAR szPathFile[MAX_PATH];
             const char* pPath = file.filename;
             
-            sprintf(szPathFile, "%s\\%s", szPath, pPath);
+            sprintf(szPathFile, "%s/%s", szPath, pPath);
                 
             if(file.is_dir)
                 DestroyDirectoryA(szPathFile);

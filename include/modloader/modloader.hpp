@@ -253,6 +253,9 @@ namespace modloader
     {
         out.assign(std::string(plugin_ptr->loader->gamepath));
         out.append(this->filepath());
+#ifdef __ANDROID__
+        out = ml_path(out.c_str());     // android: '/' and case-insensitive match (Android/data is case-sensitive)
+#endif
         return out;
     }
 

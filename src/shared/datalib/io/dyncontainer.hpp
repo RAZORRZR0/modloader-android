@@ -47,7 +47,7 @@ namespace std {
 /*
  *  Input
  */
-template<class CharT, class Traits, class ContainerType, typename = std::enable_if<is_dyncontainer<ContainerType>::value>::type>
+template<class CharT, class Traits, class ContainerType, typename = typename std::enable_if<datalib::is_dyncontainer<ContainerType>::value>::type>   // android: qualified
 inline
 std::basic_istream<CharT, Traits>& operator>>(std::basic_istream<CharT, Traits>& is, ContainerType& cont)
 {
@@ -74,7 +74,7 @@ std::basic_istream<CharT, Traits>& operator>>(std::basic_istream<CharT, Traits>&
 /*
  *  Output
  */
-template<class CharT, class Traits, class ContainerType, typename = std::enable_if<is_dyncontainer<ContainerType>::value>::type>
+template<class CharT, class Traits, class ContainerType, typename = typename std::enable_if<datalib::is_dyncontainer<ContainerType>::value>::type>   // android: qualified
 inline
 std::basic_ostream<CharT, Traits>& operator<<(std::basic_ostream<CharT, Traits>& os, const ContainerType& cont)
 {

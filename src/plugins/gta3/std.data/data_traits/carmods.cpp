@@ -138,6 +138,10 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
 
     auto ReloadUpgrades = []
     {
+#ifdef __ANDROID__
+        // shortcut: resetting the upgrade tables needs arm64 CVehicleModelInfo offsets; carmods.dat changes apply on restart
+        modloader::plugin_ptr->Log("carmods.dat changes will apply after restarting the game.");
+#else
         // Restore the amount of linked upgrades so carmods.dat can fill it again
         char* linkedUpgradeList = mem_ptr(0xB4E6D8).get();
         *(int*)(linkedUpgradeList + 0x78) = 0;
@@ -152,6 +156,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
         }
 
         injector::cstd<void()>::call<0x5B65A0>();
+#endif
     };
 
     // Data File merger
@@ -173,7 +178,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
                 {
                     carmods_store store;
                     store.insert<carmods_traits::mods_type>(line);
-                    return store;
+                    return maybe<std::decay_t<decltype(store)>>(std::move(store));   // android: explicit optional
                 }
             }
             else

@@ -186,6 +186,12 @@ void TextPlugin::ReloadGXT()
 {
     if(loader->has_game_started)    // Only if game has started up...
     {
+#ifdef __ANDROID__
+        // android: CText::Load(TheText, 0) re-reads the current language's GXT through NvFOpen
+        static auto Load = ml::sym<void(void*, unsigned char)>("_ZN5CText4LoadEh");
+        if(void* text = ml::sym<void>("TheText")) Load(text, 0);
+#else
+
         injector::scoped_nop<10> nop_check;
         nop_check.make_nop(0x57326E, gvm.IsIII()? 2 : 6);                       // NOP some menu field check that avoids reloading of text
         void* menumgr = lazy_pointer<0xBA6748>().get();                         // FrontEndManager
@@ -193,5 +199,6 @@ void TextPlugin::ReloadGXT()
             injector::thiscall<void(void*, bool)>::call<0x573260>(menumgr, false);  // CMenuManager::InitialiseChangedLanguageSettings
         else
             injector::thiscall<void(void*)>::call<0x573260>(menumgr);  // CMenuManager::InitialiseChangedLanguageSettings (?)
+#endif
     }
 }

@@ -78,7 +78,7 @@ auto find_dominant_data(ForwardIterator first, ForwardIterator last, const Key& 
 
     for(auto st = first; st != last; ++st)
     {
-        bool is_default = st->default();
+        bool is_default = st->is_default_store();
 
         if(st->ready())
         {

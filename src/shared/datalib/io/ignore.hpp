@@ -16,7 +16,7 @@ namespace datalib {
 template<class CharT, class Traits, typename T, class IgTraits> inline
 basic_icheckstream<CharT, Traits>& operator>>(basic_icheckstream<CharT, Traits>& is, const ignore<T, IgTraits>& ig)
 {
-    basic_icheckstream<CharT, Traits>::sentry  xsentry(is);
+    typename basic_icheckstream<CharT, Traits>::sentry  xsentry(is);   // android: typename
     if(xsentry)
     {
         auto& dummy = *((const T*)(nullptr));

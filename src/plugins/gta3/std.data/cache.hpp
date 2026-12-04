@@ -627,7 +627,7 @@ class caching_stream
         // Aliases
         using listing_list_type = std::vector<std::pair<std::string, info>>;    // .first is file path, .second is file info
         using store_list_type   = std::vector<StoreType>;
-        using readme_data_type  = std::list<std::pair<const modloader::file*, std::pair<size_t, std::reference_wrapper<const StoreType>>>>; // comes from data.hpp
+        using readme_data_type  = std::list<std::pair<const modloader::file*, std::pair<uint32_t, std::reference_wrapper<const StoreType>>>>; // comes from data.hpp (android: uint32_t as there; size_t is 64-bit here)
 
     protected:
 

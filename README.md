@@ -1,3 +1,5 @@
+> **Android:** this fork adds a port to GTA San Andreas for Android 2.11. See [ANDROID.md](ANDROID.md).
+
 # Mod Loader
 
 Mod Loader is a plugin for Grand Theft Auto III, Vice City and San Andreas that adds an easy and user-friendly way to install and uninstall modifications into the game, as if the game had official modding support. No changes are **ever** made to the original game files, everything is injected on the fly, at runtime!

@@ -28,6 +28,64 @@ static std::string MakePathRelativeTo(const std::string& path, const std::string
     return path;
 }
 
+#ifdef __ANDROID__
+#include <jni.h>
+#include <ml_hook.hpp>
+extern void ml_android_set_cwd();   // android/entry.cpp
+extern bool ml_install_fileopen_hook();   // android/fileopen.cpp
+
+static void (*CGame_Process_orig)();
+static void (*g_tick)();      // set in Loader::Patch, which may call the private Tick()
+static void CGame_Process_hook()
+{
+    g_tick();
+    CGame_Process_orig();
+}
+
+/*
+ * JNI_OnLoad
+ *      Entry-point. System.loadLibrary("modloader") runs right after System.loadLibrary("Game"),
+ *      before the game reads any data: the Android counterpart of the WinMain hook.
+ */
+extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM*, void*)
+{
+    hLoaderModule = (void*)&JNI_OnLoad;     // any address inside this module, see GetModuleFileNameA
+    shadowhook_init(SHADOWHOOK_MODE_MULTI, false);   // MULTI: no per-proxy stack bookkeeping (SHARED needs SHADOWHOOK_STACK_SCOPE in every hook)
+    loader.Patch();
+    return JNI_VERSION_1_6;
+}
+
+bool Loader::Patch()
+{
+    if(!ml::game_handle())
+    {
+        this->Error("libGame.so is not loaded; modloader must load after it.");
+        return false;
+    }
+
+    InstallExceptionCatcher([](const char* buffer)
+    {
+        Log("\n\n");
+        LogGameVersion();
+        Log(buffer);
+        loader.Shutdown();
+    });
+
+    g_tick = [] { loader.Tick(); };
+    if(!ml::hook("_ZN5CGame7ProcessEv", &CGame_Process_hook, &CGame_Process_orig))
+        Log("Warning: could not hook CGame::Process; per-frame tick disabled.");
+
+    if(!ml_install_fileopen_hook())
+    {
+        this->Error("Could not hook NvFOpen; file overrides are disabled.");
+        return false;
+    }
+
+    ml_android_set_cwd();   // game root = external files dir, where 'modloader/' lives
+    this->Startup();
+    return true;
+}
+#else
 /*
  * DllMain
  *      Entry-point
@@ -141,6 +199,8 @@ bool Loader::Patch()
     }
 }
 
+#endif
+
 /*
  *  Loader::Startup
  *      Starts the loader
@@ -248,8 +308,7 @@ void Loader::Startup()
             char hash_as_string[128];
             std::string normal_path = NormalizePath(this->gamePath);
 
-            static_assert(sizeof(size_t) == 4, "%.8x not correct");
-            sprintf(hash_as_string, "%.8x", modloader::hash(normal_path));
+            sprintf(hash_as_string, "%.8x", (uint32_t)modloader::hash(normal_path));   // android: size_t is 64-bit
 
             std::string unique_id;
             unique_id += "10"; // version of the hashing method, increase if it changes
@@ -341,7 +400,11 @@ void Loader::Shutdown()
  */
 void Loader::Tick()
 {
+#ifdef __ANDROID__
+    static int& gGameState = *ml::sym<int>("gGameState");
+#else
     static int& gGameState = *mem_ptr(0xC8D4C0).get<int>();
+#endif
     this->has_game_started = (gGameState >= 7);
     this->has_game_loaded  = (gGameState >= 9);
     this->CheckWatcher();   // updates from changes in the filesystem
@@ -380,7 +443,11 @@ void Loader::TestHotkeys()
 void Loader::LogGameVersion()
 {
     char buffer[128];
+#ifdef __ANDROID__
+    Log("Game version: GTA SA Android (libGame.so)");
+#else
     Log("Game version: %s", injector::address_manager::singleton().GetVersionText(buffer));
+#endif
 }
 
 /*

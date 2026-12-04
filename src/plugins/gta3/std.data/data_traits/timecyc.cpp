@@ -22,7 +22,7 @@ static auto xinit = initializer([](DataPlugin* plugin_ptr)
 {
     auto ReloadTimeCycle = []
     {
-        injector::cstd<void()>::call<0x5BBAC0>();   // CTimeCycle::Initialise
+        injector::cstd<void(bool)>::call<0x5BBAC0>(false);   // android: pass the bool the function takes   // CTimeCycle::Initialise
         // XXX there are some vars at the end of that function body which should not be reseted while the game runs...
         // doesn't cause serious issues but well... shall we take care of them?
     };
