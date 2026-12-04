@@ -31,7 +31,8 @@ Limits:
 
 ## Building
 
-You need the Android NDK (r27) and CMake with Ninja.
+Clone with `--recursive` (ShadowHook is a submodule), or run `git submodule update --init` after cloning. You need the
+Android NDK (r27) and CMake with Ninja.
 
 ```bash
 ANDROID_NDK=/path/to/ndk ./build.sh
