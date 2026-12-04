@@ -1,29 +1,97 @@
-> **Android:** this fork adds a port to GTA San Andreas for Android 2.11. See [ANDROID.md](ANDROID.md).
+# Mod Loader for GTA San Andreas Android (2.11)
 
-# Mod Loader
+A port of [Mod Loader](https://github.com/thelink2012/modloader) to **GTA San Andreas for Android, version 2.11
+(classic, `com.rockstargames.gtasa`)**. It is not for the Definitive Edition.
 
-Mod Loader is a plugin for Grand Theft Auto III, Vice City and San Andreas that adds an easy and user-friendly way to install and uninstall modifications into the game, as if the game had official modding support. No changes are **ever** made to the original game files, everything is injected on the fly, at runtime!
+It works the way the PC version does: put a mod in its own folder inside `modloader/`, start the game, and the mod is
+loaded. You don't replace game files and you don't edit archives.
 
-The usage is as simple as inserting the mod files into the *modloader/* directory. Uninstalling is as easy as that too, delete the mod files and you are done. Hot swapping mods while the game is running? By using Mod Loader you can!
+This repository holds only what the Android build uses: the parts of upstream's core, plugins and libraries it
+compiles, plus the Android code. The full PC project is at [thelink2012/modloader](https://github.com/thelink2012/modloader).
 
-Still not sure? Check out [this](https://www.youtube.com/watch?v=TvRpQa8dJ7E) nice video from Ivey. For more, check out our [GTAForums](http://gtaforums.com/topic/669520-mod-loader/) thread and our [GTAGarage](http://www.gtagarage.com/mods/show.php?id=25377) page.
+## Using it
 
-### Building and Installing
+The mods folder is `Android/data/com.rockstargames.gtasa/files/modloader/` on the phone's storage. The game creates it
+on the first run. Put each mod in its own subfolder. The log is `modloader/modloader.log`.
 
-Requirements:
+| Mod content | Plugin | Notes |
+|---|---|---|
+| Data files (`handling.cfg`, `gta.dat`, `*.ide`, `carcols`, `timecyc`, ...) | std.data | upstream plugin; files are merged with the stock ones |
+| Text (`*.fxt`) | std.text | upstream plugin |
+| Scripts (`main.scm`, ...) | std.scm | upstream plugin |
+| Models and streamed files (`*.dff`, `*.col`, `*.ifp`, `*.ipl`, `*.rrr`, `nodes*.dat`, `*.scm` in img folders, `.img` folders) | std.stream | Android rewrite; packed into one cached IMG at startup |
+| Textures: PC `*.txd`, or `<texture name>.png` | std.stream | PC TXDs are converted to PNG once and cached; textures are replaced by name |
+| `effects.fxp`, grass and plant models | std.fx | Android rewrite |
+| Native plugins (`*.so`, arm64-v8a) | std.asi | Android rewrite; the `.so` is loaded at startup the way PC loads an `.asi` |
+| Sounds: `<PAK>/Bank_NNN/sound_NNN.wav` or `.mp3`; music and streams: `<ARCHIVE>/Track_NNN.mp3` | std.bank | Android rewrite; replaces single entries of `audio/sfx/*.osw` and `audio/streams/*.osw` |
 
-+ [Premake 5](https://premake.github.io/download/) *(install with `winget install -e --id Premake.Premake.5.Beta`, or download from the official website)*
-+ [Visual Studio](https://www.visualstudio.com/downloads) 2017 or greater.
-+ [Windows XP Platform Toolset](https://learn.microsoft.com/en-us/cpp/build/configuring-programs-for-windows-xp) is required; add it from Visual Studio’s Individual Components Installer if needed.
+### In-game menu
 
-Run the following command in the root of this directory to generate the project files:
+Options has a **Mod Loader** tile, the Android counterpart of the PC menu. It is built from the game's own menu screens,
+so it looks and works like the other options pages (touch or controller).
 
-    premake5 vs2022
+- **Mod Loader:** Mods, Load mods, Plugins, Log, Log file opens.
+- **Mods:** every mod with its state and priority. Tap one to turn it on or off or to change its priority.
 
-You can install the generated binaries into your game directory by running:
+Changes are saved to `modloader.ini` and `.data/config.ini`, as on PC, and apply when the game next starts.
+Set `EnableMenu = false` in `.data/config.ini` to hide the tile.
 
-    premake5 install "C:/Program Files (x86)/Rockstar Games/GTA San Andreas"
+Limits:
+- Changes need a game restart.
+- PC `.asi`, `.dll` and `.cleo` plugins can't run on Android. The log names them.
+- WAV sounds must be mono 16-bit PCM, and stream tracks must be MP3.
+- 4-bit palette textures are skipped.
+- Player clothing (`player.img`) isn't handled.
 
-Or, you might want the files to be automatically installed every time you build the solution:
- 
-    premake5 vs2022 "--idir=C:/Program Files (x86)/Rockstar Games/GTA San Andreas"
+## Building
+
+Clone with `--recursive` (ShadowHook is a submodule), or run `git submodule update --init` after cloning. You need the
+Android NDK (r27) and CMake with Ninja.
+
+```bash
+ANDROID_NDK=/path/to/ndk ./build.sh
+```
+
+The libraries are written to `build/`: `libmodloader.so`, the `libstd.*.so` plugins and `libshadowhook_nothing.so`.
+
+## Installing
+
+`tools/patch_apk.sh` takes your own copy of the game's APK. It adds a `System.loadLibrary("modloader")` call right after
+the game loads `libGame.so`, copies the built libraries into the APK and signs it with a local debug key. Every other
+entry of the APK is kept as it was.
+
+```bash
+tools/patch_apk.sh base.apk build/ gtasa-modloader.apk
+```
+
+On a rooted device, `tools/push_libs.sh` copies a fresh build into the installed game without reinstalling it. Set
+`ADB_DEVICE` first.
+
+No game files are included in this repository. You need your own legal copy of the game.
+
+## How it works
+
+- The upstream core (`src/core`) and plugins (`src/plugins`) are compiled for Android. Upstream files changed for
+  Android keep the change in `__ANDROID__` blocks or mark it with an `// android:` comment.
+- `compat/` holds the Win32 surface the core uses, implemented on POSIX, plus replacements for the x86 injector
+  headers. It also translates the PC addresses that upstream plugins hook into the Android game's exported symbols.
+- `android/` has the entry point, the crash log, the in-game menu and the file funnel. Every game read goes through `NvFOpen`, which is
+  hooked once and offers each path to the plugins. The same folder holds the Android plugins listed above.
+- Hooks use [ShadowHook](https://github.com/bytedance/android-inline-hook). They are found through exported symbol
+  names, and code layout is checked before a hook is installed, so nothing depends on a fixed address.
+
+## Credits
+
+- **Mod Loader** by [LINK/2012 (thelink2012)](https://github.com/thelink2012/modloader) and its contributors. This port
+  is built on its core, its plugins and its design. Its license (`LICENSE`) applies.
+- **ShadowHook** (Android inline hook) by ByteDance, MIT license, `third_party/shadowhook/LICENSE`.
+- [PabloModsx/gta-android](https://github.com/PabloModsx/gta-android) and
+  [Almamu/gtasa-pc-matching](https://github.com/Almamu/gtasa-pc-matching) were the decompilation references used to map
+  the PC game to the Android build.
+- [AML (AndroidModLoader)](https://github.com/RusJJ/AndroidModLoader) by RusJJ: the APK patching approach in
+  `tools/patch_apk.sh` follows AML's injector.
+- Libraries vendored by upstream: Boost, cereal, tinympl, utf8-cpp. zlib (from the NDK) is used for PNG writing.
+- Android port by [RAZORRZR0](https://github.com/RAZORRZR0).
+
+Grand Theft Auto and San Andreas are trademarks of Take-Two Interactive Software. This project is not affiliated with
+or endorsed by Rockstar Games or Take-Two Interactive.
