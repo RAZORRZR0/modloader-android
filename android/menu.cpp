@@ -1,8 +1,10 @@
 // Android counterpart of upstream extras/gta3/menu.cpp (the PC "Mod Loader" options page), built natively from the
 // game's own menu classes, so it looks and handles input (touch, pad, keyboard) like every other options page:
 //   Options -> "Mod Loader" tile (FlowScreen::AddItem in the hooked SettingsScreen constructor)
-//     -> Mod Loader page (CharSelectScreen): Mods, Load mods, Plugins, Log, Log file opens
-//        -> Mods page: one row per mod (state and priority) -> mod page: Enabled, Priority, Raise/Lower priority
+//     -> Mod Loader page (CharSelectScreen): Mods, Load mods, Plugins, Log, Log file opens, Debug
+//        -> Mods page: one row per mod (state and priority) -> mod page: Enabled, Priority, Raise/Lower priority,
+//           Settings <ini> (ini editor)
+//        -> Debug page: time, freeze time, weather, freeze weather, the game's cheats
 // Rows are ActionSelections (tap/select runs a callback) with their own vtable copy whose Render draws a title on the
 // left and a value on the right, the same two MenuScreen::DrawTextDirect calls SettingSelection::Render makes.
 // Changes go through the loader's profile and Save*Config, as on PC, and apply at the next game start
@@ -17,6 +19,10 @@
 #include <ml_hook.hpp>
 #include <functional>
 #include <unordered_map>
+#include <dirent.h>
+#include <cmath>
+#include <memory>
+#include <algorithm>
 
 // Upstream's friend of Loader (the PC menu class); here only the access the pages need
 class TheMenu
@@ -134,6 +140,193 @@ namespace
 
     const char* on_off(bool b) { return b ? "On" : "Off"; }
 
+    // ---- ini editor: the mod's own .ini files, edited in place ----
+    // Values change by tapping: 0/1 and true/false toggle; a "{a|b|c}" or "{0=Off|1=On}" in the key's comment
+    // (on its line or the comment lines just above) cycles through those; "{min..max}" steps through the range.
+    // That is the comment convention Proper Shaders uses for its in-game editor. Anything else is shown only.
+    struct IniKey
+    {
+        size_t line;                        // index in Ini::lines
+        size_t vpos, vlen;                  // the value's position in that line
+        std::string section, key;
+        std::vector<std::pair<std::string, std::string>> options;   // value, label
+        double lo = 0, hi = 0; bool range = false, real = false;
+    };
+    struct Ini
+    {
+        std::string path;
+        std::vector<std::string> lines;
+        std::vector<IniKey> keys;
+
+        std::string value(const IniKey& k) const { return lines[k.line].substr(k.vpos, k.vlen); }
+        bool save() const
+        {
+            FILE* f = fopen(path.c_str(), "w");
+            if (!f) return false;
+            for (auto& l : lines) { fputs(l.c_str(), f); fputc('\n', f); }
+            return fclose(f) == 0;
+        }
+    };
+
+    std::string trim(std::string s)
+    {
+        size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
+        return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+    }
+
+    // The "{...}" spec of a comment into options or a range; dependency marks like {+Base.X} and {file} are ignored
+    void ParseSpec(IniKey& k, const std::string& comment)
+    {
+        for (size_t p = comment.find('{'); p != std::string::npos; p = comment.find('{', p + 1))
+        {
+            size_t e = comment.find('}', p);
+            if (e == std::string::npos) return;
+            std::string spec = comment.substr(p + 1, e - p - 1);
+            if (spec.empty() || spec[0] == '+' || spec == "file") continue;
+            if (size_t d = spec.find(".."); d != std::string::npos && spec.find('|') == std::string::npos)
+            {
+                char* end;
+                double a = strtod(spec.c_str(), &end), b = strtod(spec.c_str() + d + 2, nullptr);
+                if (end == spec.c_str() + d && b > a) { k.lo = a; k.hi = b; k.range = true; k.real = spec.find('.') < d; return; }
+                continue;
+            }
+            if (spec.find('|') == std::string::npos) continue;
+            size_t s = 0;
+            while (s <= spec.size())
+            {
+                size_t bar = spec.find('|', s); if (bar == std::string::npos) bar = spec.size();
+                std::string o = trim(spec.substr(s, bar - s));
+                size_t eq = o.find('=');
+                if (!o.empty()) k.options.emplace_back(trim(o.substr(0, eq)), eq == std::string::npos ? o : trim(o.substr(eq + 1)));
+                s = bar + 1;
+            }
+            return;
+        }
+    }
+
+    std::shared_ptr<Ini> LoadIni(const std::string& path)
+    {
+        FILE* f = fopen(path.c_str(), "r");
+        if (!f) return nullptr;
+        auto ini = std::make_shared<Ini>();
+        ini->path = path;
+        char buf[1024];
+        while (fgets(buf, sizeof(buf), f))
+        {
+            std::string l = buf;
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+            ini->lines.push_back(l);
+        }
+        fclose(f);
+        std::string section, above;   // above: the comment lines just before a key
+        for (size_t i = 0; i < ini->lines.size(); i++)
+        {
+            const std::string& l = ini->lines[i];
+            std::string t = trim(l);
+            if (t.empty()) { above.clear(); continue; }
+            if (t[0] == ';' || t[0] == '#') { above += t; continue; }
+            if (t[0] == '[') { section = t.substr(1, t.find(']') - 1); above.clear(); continue; }
+            size_t eq = l.find('=');
+            if (eq == std::string::npos) { above.clear(); continue; }
+            IniKey k;
+            k.line = i; k.section = section; k.key = trim(l.substr(0, eq));
+            size_t cm = l.find(';', eq);
+            size_t vs = l.find_first_not_of(" \t", eq + 1), ve = cm == std::string::npos ? l.size() : cm;
+            if (vs == std::string::npos || vs > ve) vs = ve;
+            while (ve > vs && isspace((unsigned char)l[ve - 1])) ve--;
+            k.vpos = vs; k.vlen = ve - vs;
+            ParseSpec(k, cm == std::string::npos ? "" : l.substr(cm));
+            if (k.options.empty() && !k.range) ParseSpec(k, above);
+            above.clear();
+            ini->keys.push_back(std::move(k));
+        }
+        return ini;
+    }
+
+    // The next value of a key on a tap, or "" if it can't be edited here
+    std::string NextValue(const IniKey& k, const std::string& v)
+    {
+        if (!k.options.empty())
+        {
+            for (size_t i = 0; i < k.options.size(); i++)
+                if (!strcasecmp(k.options[i].first.c_str(), v.c_str())) return k.options[(i + 1) % k.options.size()].first;
+            return k.options[0].first;
+        }
+        if (k.range)
+        {
+            double step = k.real ? (k.hi - k.lo) / 10 : std::max(1.0, std::floor((k.hi - k.lo) / 16));
+            double x = strtod(v.c_str(), nullptr) + step;
+            if (x > k.hi + step * 0.01) x = k.lo;
+            char b[32];
+            if (k.real) snprintf(b, sizeof(b), "%.2f", x); else snprintf(b, sizeof(b), "%d", (int)std::lround(x));
+            return b;
+        }
+        if (v == "0") return "1";
+        if (v == "1") return "0";
+        if (!strcasecmp(v.c_str(), "true")) return "false";
+        if (!strcasecmp(v.c_str(), "false")) return "true";
+        return "";
+    }
+
+    std::string Label(const IniKey& k, const std::string& v)
+    {
+        for (auto& o : k.options) if (!strcasecmp(o.first.c_str(), v.c_str())) return o.second;
+        if (k.options.empty() && !k.range && (v == "0" || v == "1")) return v == "1" ? "On" : "Off";
+        return v.size() > 14 ? v.substr(0, 13) + "~" : v;
+    }
+
+    void OpenIniPage(const std::string& path, const std::string& name)
+    {
+        auto ini = LoadIni(path);
+        std::string title = name.size() > 20 ? name.substr(0, 17) + "..." : name;
+        void* page = NewPage("ML_INI", title);
+        if (!ini) { AddRow(page, "Cannot read this file", nullptr, nullptr); Open(page); return; }
+        bool sections = false;
+        for (auto& k : ini->keys) if (k.section != ini->keys[0].section) sections = true;
+        std::string section = "\x01";
+        for (size_t i = 0; i < ini->keys.size(); i++)
+        {
+            const IniKey& k = ini->keys[i];
+            if (sections && k.section != section) AddRow(page, "- " + (section = k.section) + " -", nullptr, nullptr);
+            auto value = [ini, i] { return Label(ini->keys[i], ini->value(ini->keys[i])); };
+            std::function<void()> act;
+            if (!NextValue(k, ini->value(k)).empty())
+                act = [ini, i] {
+                    IniKey& k = ini->keys[i];
+                    std::string n = NextValue(k, ini->value(k));
+                    ini->lines[k.line].replace(k.vpos, k.vlen, n);
+                    k.vlen = n.size();
+                    if (!ini->save()) loader.Log("Warning: menu: could not write \"%s\".", ini->path.c_str());
+                };
+            AddRow(page, k.key, value, act);
+        }
+        AddRow(page, "Saved at once, most mods read it at start", nullptr, nullptr);
+        Open(page);
+    }
+
+    // The mod's .ini files, in its folder and one folder down (Proper Shaders keeps its in settings/)
+    std::vector<std::pair<std::string, std::string>> ModInis(Loader::ModInformation* mod)
+    {
+        std::vector<std::pair<std::string, std::string>> out;   // path, shown name
+        std::string root = ml_path((std::string(loader.gamepath) + mod->GetPath()).c_str());
+        if (!root.empty() && root.back() != '/') root += '/';
+        std::function<void(const std::string&, const std::string&, int)> scan = [&](const std::string& dir, const std::string& rel, int depth) {
+            DIR* d = opendir(dir.c_str());
+            if (!d) return;
+            while (dirent* e = readdir(d))
+            {
+                std::string n = e->d_name;
+                if (n[0] == '.') continue;
+                if (e->d_type == DT_DIR) { if (depth < 1) scan(dir + n + "/", rel + n + "/", depth + 1); continue; }
+                if (n.size() > 4 && !strcasecmp(n.c_str() + n.size() - 4, ".ini")) out.emplace_back(dir + n, rel + n);
+            }
+            closedir(d);
+        };
+        scan(root, "", 0);
+        std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return strcasecmp(a.second.c_str(), b.second.c_str()) < 0; });
+        return out;
+    }
+
     void OpenModPage(Loader::ModInformation* mod)
     {
         auto& prof = mod->Parent().Profile();
@@ -154,6 +347,12 @@ namespace
         };
         AddRow(page, "Raise priority +5", nullptr, [step] { step(5); });
         AddRow(page, "Lower priority -5", nullptr, [step] { step(-5); });
+        for (auto& ini : ModInis(mod))
+        {
+            std::string shown = ini.second;
+            for (auto& c : shown) c = (char)toupper((unsigned char)c);
+            AddRow(page, "Settings " + ini.second, nullptr, [ini, shown] { OpenIniPage(ini.first, shown); });
+        }
         AddRow(page, "Applies when the game starts", nullptr, nullptr);
         Open(page);
     }
@@ -177,6 +376,60 @@ namespace
         Open(page);
     }
 
+    // Debug page: time, weather and the game's own cheats, all through exported CClock/CWeather/CCheat symbols
+    void (*Clock_Update)();
+    bool g_freeze_time;
+    void ClockUpdate() { if (!g_freeze_time) Clock_Update(); }
+
+    const char* kWeather[] = { "Extrasunny LA", "Sunny LA", "Extrasunny smog LA", "Sunny smog LA", "Cloudy LA",
+        "Sunny SF", "Extrasunny SF", "Cloudy SF", "Rainy SF", "Foggy SF", "Sunny Vegas", "Extrasunny Vegas",
+        "Cloudy Vegas", "Extrasunny country", "Sunny country", "Cloudy country", "Rainy country",
+        "Extrasunny desert", "Sunny desert", "Sandstorm desert", "Underwater", "Extra colours 1", "Extra colours 2" };
+    constexpr int kWeatherCount = sizeof(kWeather) / sizeof(*kWeather);
+
+    void OpenDebugPage()
+    {
+        void* page = NewPage("ML_DBG", "Debug");
+        auto* hours = ml::sym<uint8_t>("_ZN6CClock18ms_nGameClockHoursE");
+        auto* minutes = ml::sym<uint8_t>("_ZN6CClock20ms_nGameClockMinutesE");
+        auto* day = ml::sym<uint8_t>("_ZN6CClock10CurrentDayE");
+        auto SetClock = (void (*)(uint8_t, uint8_t, uint8_t))ml::sym("_ZN6CClock12SetGameClockEhhh");
+        if (hours && minutes && day && SetClock)
+        {
+            auto add = [=](int m) { int t = (*hours * 60 + *minutes + m) % 1440; SetClock(t / 60, t % 60, *day); };
+            AddRow(page, "Time", [=] { char b[8]; snprintf(b, sizeof b, "%02d:%02d", *hours, *minutes); return std::string(b); },
+                   [add] { add(60); });
+            AddRow(page, "Time +10 minutes", nullptr, [add] { add(10); });
+            AddRow(page, "Freeze time", [] { return on_off(g_freeze_time); }, [] {
+                if (!Clock_Update && !ml::hook("_ZN6CClock6UpdateEv", &ClockUpdate, &Clock_Update)) return;
+                g_freeze_time = !g_freeze_time;
+            });
+        }
+        auto* oldw = ml::sym<int16_t>("_ZN8CWeather14OldWeatherTypeE");
+        auto* forced = ml::sym<int16_t>("_ZN8CWeather17ForcedWeatherTypeE");
+        auto ForceNow = (void (*)(int16_t))ml::sym("_ZN8CWeather15ForceWeatherNowEs");
+        auto Release = (void (*)())ml::sym("_ZN8CWeather14ReleaseWeatherEv");
+        if (oldw && forced && ForceNow && Release)
+        {
+            AddRow(page, "Weather", [=] { return *oldw >= 0 && *oldw < kWeatherCount ? std::string(kWeather[*oldw]) : std::to_string(*oldw); },
+                   [=] { ForceNow(int16_t((*oldw + 1) % kWeatherCount)); });
+            AddRow(page, "Freeze weather", [=] { return on_off(*forced >= 0); },
+                   [=] { if (*forced >= 0) Release(); else ForceNow(*oldw); });
+        }
+        struct { const char* title; const char* name; } cheats[] = {
+            { "Health, armour, money", "_ZN6CCheat22MoneyArmourHealthCheatEv" },
+            { "Weapons", "_ZN6CCheat12WeaponCheat1Ev" },
+            { "Wanted level down", "_ZN6CCheat20WantedLevelDownCheatEv" },
+            { "Wanted level up", "_ZN6CCheat18WantedLevelUpCheatEv" },
+            { "Toggle invincibility", "_ZN6CCheat25TogglePlayerInvincibilityEv" },
+            { "Toggle never wanted", "_ZN6CCheat14NotWantedCheatEv" },
+            { "Toggle jetpack", "_ZN6CCheat12JetpackCheatEv" },
+        };
+        for (auto& c : cheats)
+            if (auto f = (void (*)())ml::sym(c.name)) AddRow(page, c.title, nullptr, f);
+        Open(page);
+    }
+
     void OpenMainPage()
     {
         void* page = NewPage("ML_TTL", "Mod Loader");
@@ -192,6 +445,7 @@ namespace
                [] { TheMenu::log() = !TheMenu::log(); loader.SaveBasicConfig(); });
         AddRow(page, "Log file opens", [] { return on_off(ml_get_fileopen_trace()); },
                [] { ml_set_fileopen_trace(!ml_get_fileopen_trace()); loader.SaveBasicConfig(); });
+        AddRow(page, "Debug", nullptr, OpenDebugPage);
         AddRow(page, "Changes apply when the game starts", nullptr, nullptr);
         Open(page);
     }

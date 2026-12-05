@@ -125,7 +125,10 @@ class AsiPlugin : public modloader::basic_plugin
                 return false;
             }
 
+            // The plugin's own folder (its copy runs from the private dir), for its config: getenv("ML_PLUGIN_DIR") in its constructors
+            setenv("ML_PLUGIN_DIR", src.substr(0, src.rfind('/')).c_str(), 1);
             void* h = dlopen(dst.c_str(), RTLD_NOW);
+            unsetenv("ML_PLUGIN_DIR");
             if (!h)
             {
                 Log("Error: failed to load \"%s\": %s", f.filedir(), dlerror());
