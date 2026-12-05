@@ -20,7 +20,10 @@ using namespace modloader;
 
 namespace
 {
-    const char kImgGamePath[] = "MLSTREAM.IMG";     // what the game opens (ms_files names hold < 40 chars)
+    // What the game opens (ms_files names hold < 40 chars). CStreaming::ConvertBufferToObject names a model's texture
+    // database after its image, the part between the last '\\' and ".IMG" (TEXDB\\GTA3.IMG -> GTA3): without a folder
+    // that is a null pointer + 1. Mod models get the world database, gta3, as the game's own map models do.
+    const char kImgGamePath[] = "MLSTREAM\\GTA3.IMG";
     const size_t kSector = 2048;
 
     struct entry { const modloader::file* file; uint32_t offset = 0, size = 0; std::string imgsrc; };
@@ -28,6 +31,7 @@ namespace
     std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
 
     std::map<std::string, entry> g_entries;         // lowercase name in the IMG -> source
+    std::map<std::string, const modloader::file*> g_nonstream;  // .col files gta.dat loads itself (COLFILE)
     const modloader::file* g_pedifp = nullptr;
     std::string g_imgpath;                          // absolute path of the built IMG
     int g_imgslot = -1;
@@ -105,6 +109,69 @@ namespace
         else GetPNGFilename_orig(self, out, name);
     }
 
+
+    // A mod texture whose name no database has (new props, new txds) can't go through LoadFullTexture: the lookup
+    // TextureDatabaseRuntime::GetTexture(name) finds nothing and the model draws white. There it is built from the
+    // PNG once and kept (one reference held here; callers add their own, as for database textures).
+    void* (*GetTexture_orig)(const char*);
+    std::map<std::string, void*> g_newtex;          // lowercase name -> RwTexture* (null: the PNG failed)
+    std::mutex g_newtex_mutex;
+
+    void* GetTexture_hook(const char* name)
+    {
+        void* tex = GetTexture_orig(name);
+        if (tex || !name || !g_tex_layout_ok) return tex;
+        auto it = g_textures.find(lower(name));
+        if (it == g_textures.end()) return nullptr;
+        std::lock_guard<std::mutex> lock(g_newtex_mutex);
+        auto made = g_newtex.find(it->first);
+        if (made != g_newtex.end()) return made->second;
+
+        static auto read_png   = ml::sym<void*(const char*)>("_Z14RtPNGImageReadPKc");
+        static auto img_free   = ml::sym<int(void*)>("_Z14RwImageDestroyP7RwImage");
+        static auto find_fmt   = ml::sym<void*(void*, int, int*, int*, int*, int*)>("_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_");
+        static auto ras_new    = ml::sym<void*(int, int, int, int)>("_Z14RwRasterCreateiiii");
+        static auto ras_free   = ml::sym<int(void*)>("_Z15RwRasterDestroyP8RwRaster");
+        static auto ras_set    = ml::sym<void*(void*, void*)>("_Z20RwRasterSetFromImageP8RwRasterP7RwImage");
+        static auto tex_new    = ml::sym<void*(void*)>("_Z15RwTextureCreateP8RwRaster");
+        static auto tex_name   = ml::sym<void*(void*, const char*)>("_Z16RwTextureSetNameP9RwTexturePKc");
+        void* result = nullptr;
+        if (read_png && img_free && find_fmt && ras_new && ras_free && ras_set && tex_new && tex_name)
+        {
+            const tex_src& src = it->second;
+            t_png = &src;                               // transform() maps the file name back to the mod's PNG
+            void* img = read_png(src.filename.c_str());
+            t_png = nullptr;
+            int w, h, d, flags;
+            if (img && find_fmt(img, 4 /* rwRASTERTYPETEXTURE */, &w, &h, &d, &flags))
+                if (void* ras = ras_new(w, h, d, flags))
+                {
+                    if (ras_set(ras, img) && (result = tex_new(ras)))
+                    {
+                        tex_name(result, name);
+                        *(uint32_t*)((char*)result + 0x60) = 0x1102;   // filterAddressing: linear, wrap u and v
+                    }
+                    else ras_free(ras);
+                }
+            if (img) img_free(img);
+            plugin_ptr->Log(result ? "Loading new texture %s." : "Warning: cannot load new texture %s.", src.what.c_str());
+        }
+        g_newtex.emplace(it->first, result);
+        return result;
+    }
+
+    // GetNameAndDamage(frame name, out, damaged) copies a model's frame name, less its _dam/_L0 suffix, into `out`;
+    // both callers (CFileLoader::SetRelatedModelInfoCB, FindRelatedModelInfoCB) pass a 21-byte stack buffer, and
+    // mod models with longer frame names overflow it (the game aborts on the stack check). Cut to 20 characters.
+    void (*GetNameAndDamage_orig)(const char*, char*, bool*);
+
+    void GetNameAndDamage_hook(const char* name, char* out, bool* damaged)
+    {
+        char full[256];
+        if (!name || strlen(name) >= sizeof full - 1) { out[0] = 0; *damaged = false; return; }
+        GetNameAndDamage_orig(name, full, damaged);
+        snprintf(out, 21, "%s", full);
+    }
 
     bool better(const modloader::file* a, const modloader::file* b);
 
@@ -314,8 +381,40 @@ namespace
             if (!strcasecmp(base, t_png->filename.c_str())) return t_png->relpath.c_str();   // relative to the game root
         }
         size_t len = strlen(path), n = sizeof(kImgGamePath) - 1;
-        if (!g_imgpath.empty() && len >= n && !strcasecmp(path + len - n, kImgGamePath))
-            return g_imgpath.c_str();
+        if (!g_imgpath.empty() && len >= n)
+        {
+            bool same = true;   // case and slash direction ignored
+            for (size_t i = 0; i < n && same; ++i)
+            {
+                char a = path[len - n + i], b = kImgGamePath[i];
+                same = (a == '/' ? '\\' : tolower((unsigned char)a)) == (b == '/' ? '\\' : tolower((unsigned char)b));
+            }
+            if (same) return g_imgpath.c_str();
+        }
+        // COLFILE lines of gta.dat (and readmes) open the .col by path: send them to the mod's file of that name and keep
+        // it out of the stream image, as PC's std.stream does (non-streamed resource). LoadLevel opens these on the game
+        // thread before CStreaming::Init2 builds the image (prepare_pass), so nothing else reads g_entries meanwhile.
+        if (len > 4 && !strcasecmp(path + len - 4, ".col"))
+        {
+            const char* base = strrchr(path, '/'); base = base ? base + 1 : path;
+            std::string key = lower(base);
+            auto ns = g_nonstream.find(key);
+            if (ns == g_nonstream.end())
+            {
+                auto it = g_entries.find(key);
+                if (it != g_entries.end() && it->second.imgsrc.empty())
+                {
+                    plugin_ptr->Log("Using non-streamed collision \"%s\".", it->second.file->filedir());
+                    ns = g_nonstream.emplace(key, it->second.file).first;
+                    g_entries.erase(it);
+                }
+            }
+            if (ns != g_nonstream.end())
+            {
+                static thread_local std::string p;
+                return (p = ns->second->fullpath()).c_str();
+            }
+        }
         if (g_pedifp && !strcasecmp(path, "anim/ped.ifp"))
         {
             static thread_local std::string p;
@@ -378,8 +477,11 @@ class StreamPlugin : public modloader::basic_plugin
             g_tex_layout_ok = check_tex_layout();
             if (!g_tex_layout_ok) Log("Warning: unexpected TextureDatabaseRuntime layout; texture replacement disabled.");
             else if (!ml::hook("_ZN22TextureDatabaseRuntime15LoadFullTextureEj", &LoadFullTexture_hook, &LoadFullTexture_orig)
-                  || !ml::hook("_ZN15TextureDatabase14GetPNGFilenameEPcPKc", &GetPNGFilename_hook, &GetPNGFilename_orig))
+                  || !ml::hook("_ZN15TextureDatabase14GetPNGFilenameEPcPKc", &GetPNGFilename_hook, &GetPNGFilename_orig)
+                  || !ml::hook("_ZN22TextureDatabaseRuntime10GetTextureEPKc", &GetTexture_hook, &GetTexture_orig))
                 g_tex_layout_ok = false, Log("Warning: could not hook the texture database; texture replacement disabled.");
+            if (!ml::hook("_Z16GetNameAndDamagePKcPcRb", &GetNameAndDamage_hook, &GetNameAndDamage_orig))
+                Log("Warning: could not hook GetNameAndDamage; long frame names in models can crash the game.");
             return ml::hook("_ZN10CStreaming15LoadCdDirectoryEPKci", &LoadCdDirectory_hook, &LoadCdDirectory_orig);
         }
 
@@ -428,6 +530,8 @@ class StreamPlugin : public modloader::basic_plugin
         {
             for (auto it = g_entries.begin(); it != g_entries.end();)
                 it = it->second.file == &f ? g_entries.erase(it) : std::next(it);
+            for (auto it = g_nonstream.begin(); it != g_nonstream.end();)
+                it = it->second == &f ? g_nonstream.erase(it) : std::next(it);
             if (g_pedifp == &f) g_pedifp = nullptr;
             for (auto it = g_textures.begin(); it != g_textures.end();)
                 it = it->second.owner == &f ? g_textures.erase(it) : std::next(it);

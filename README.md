@@ -23,7 +23,7 @@ packs made that way (for example a `texdb/` texture pack or `data/` files). A fi
 | Text (`*.fxt`) | std.text | upstream plugin |
 | Scripts (`main.scm`, ...) | std.scm | upstream plugin |
 | Models and streamed files (`*.dff`, `*.col`, `*.ifp`, `*.ipl`, `*.rrr`, `nodes*.dat`, `*.scm` in img folders, `.img` folders) | std.stream | Android rewrite; packed into one cached IMG at startup |
-| Textures: PC `*.txd`, or `<texture name>.png` | std.stream | PC TXDs are converted to PNG once and cached; textures are replaced by name |
+| Textures: PC `*.txd`, or `<texture name>.png` | std.stream | PC TXDs are converted to PNG once and cached; textures are replaced by name, and new names are added |
 | `effects.fxp`, grass and plant models | std.fx | Android rewrite |
 | Native plugins (`*.so`, arm64-v8a) | std.asi | Android rewrite; the `.so` is loaded at startup the way PC loads an `.asi` |
 | Sounds: `<PAK>/Bank_NNN/sound_NNN.wav` or `.mp3`; music and streams: `<ARCHIVE>/Track_NNN.mp3` | std.bank | Android rewrite; replaces single entries of `audio/sfx/*.osw` and `audio/streams/*.osw` |
