@@ -4,7 +4,7 @@
 //     -> Mod Loader page (CharSelectScreen): Mods, Load mods, Plugins, Log, Log file opens, Debug
 //        -> Mods page: one row per mod (state and priority) -> mod page: Enabled, Priority, Raise/Lower priority,
 //           Settings <ini> (ini editor)
-//        -> Debug page: time, freeze time, weather, freeze weather, the game's cheats
+//        -> Debug page: time, freeze time, weather, freeze weather, the game's cheats, spawn a car
 // Rows are ActionSelections (tap/select runs a callback) with their own vtable copy whose Render draws a title on the
 // left and a value on the right, the same two MenuScreen::DrawTextDirect calls SettingSelection::Render makes.
 // Changes go through the loader's profile and Save*Config, as on PC, and apply at the next game start
@@ -427,6 +427,9 @@ namespace
         };
         for (auto& c : cheats)
             if (auto f = (void (*)())ml::sym(c.name)) AddRow(page, c.title, nullptr, f);
+        // the same car in front of the player every time, for checking vehicle rendering
+        if (auto Spawn = (void (*)(int))ml::sym("_ZN6CCheat12VehicleCheatEi"))
+            AddRow(page, "Spawn car (Admiral)", nullptr, [=] { Spawn(445); });
         Open(page);
     }
 

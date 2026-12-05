@@ -35,7 +35,8 @@ so it looks and works like the other options pages (touch or controller).
   edit its `.ini` files. A tap toggles 0/1 and true/false; a `{a|b|c}`, `{0=Off|1=On}` or `{min..max}` in the
   key's comment gives the values to step through. Other values are shown but not editable.
 - **Debug:** set the time, freeze time, set or freeze the weather, and the game's cheats (health, armour and money,
-  weapons, wanted level up and down, invincibility, never wanted, jetpack). These apply at once.
+  weapons, wanted level up and down, invincibility, never wanted, jetpack), and a car spawned in front of the
+  player. These apply at once.
 
 Changes are saved to `modloader.ini` and `.data/config.ini`, as on PC, and apply when the game next starts.
 Set `EnableMenu = false` in `.data/config.ini` to hide the tile.
