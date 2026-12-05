@@ -1,4 +1,5 @@
 // One NvFOpen hook for all plugins. Every game read goes OS_FileOpen -> NvFOpen(path) -> APK asset | APK pack | fopen.
+// Mod files come first, then a loose copy of the file in the game folder, then the stock lookup.
 // Plugins register "transformers" (upstream's OpenFileDetour::OnTransform); the first non-empty result,
 // a path relative to the game root, is opened instead via the fopen fallback.
 #include <stdinc.hpp>
@@ -6,6 +7,7 @@
 #include <ml_hook.hpp>
 #include <ml_android.h>
 #include <vector>
+#include <sys/stat.h>
 #include <shared_mutex>
 
 namespace
@@ -36,6 +38,20 @@ namespace
                     return h;
                 }
                 loader.Log("Warning: override for \"%s\" could not be opened: \"%s\"", path, full.c_str());
+            }
+            else if (!modloader::IsAbsolutePath(path))
+            {
+                // A loose copy in the game folder (Android/data/<package>/files) replaces the APK's file. The stock lookup
+                // tries the APK first, so texture packs and data files put there would never be read otherwise.
+                std::string full = ml_path((std::string(loader.gamepath) + path).c_str());
+                struct stat st;
+                if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+                    if (void* h = NvFOpen_orig(full.c_str()))
+                    {
+                        if (g_trace) loader.Log("[fopen] %s -> %s (game folder)", path, full.c_str());
+                        return h;
+                    }
+                if (g_trace) loader.Log("[fopen] %s", path);
             }
             else if (g_trace) loader.Log("[fopen] %s", path);
         }

@@ -14,6 +14,9 @@ compiles, plus the Android code. The full PC project is at [thelink2012/modloade
 The mods folder is `Android/data/com.rockstargames.gtasa/files/modloader/` on the phone's storage. The game creates it
 on the first run. Put each mod in its own subfolder. The log is `modloader/modloader.log`.
 
+Loose game files in `Android/data/com.rockstargames.gtasa/files/` (the game folder) replace the APK's own copies, for
+packs made that way (for example a `texdb/` texture pack or `data/` files). A file in a mod folder still comes first.
+
 | Mod content | Plugin | Notes |
 |---|---|---|
 | Data files (`handling.cfg`, `gta.dat`, `*.ide`, `carcols`, `timecyc`, ...) | std.data | upstream plugin; files are merged with the stock ones |
