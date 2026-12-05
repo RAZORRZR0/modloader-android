@@ -157,7 +157,17 @@ struct gtadat_traits : public data_traits
             uint32_t level = data.get_slice<dtype>().get<1>();
             line.append(std::to_string(level)).push_back(' ');
         }
+        auto start = line.size();
         line.append(path_from_index(get<uint32_t>(data.get_slice<dtype>().get<0>())));
+#ifdef __ANDROID__
+        // android: LoadLevel maps the PC image names with case-sensitive compares (MODELS\ -> TEXDB\,
+        // DATA\SCRIPT\SCRIPT.IMG -> SCRIPTV1.IMG); write IMG paths as the stock gta.dat has them, or the
+        // streamed scripts and cutscenes never load (a save that needs one hangs while loading)
+        static auto imgsec = gta3::section_info::by_name(sections(), "IMG");
+        if(data.section() == imgsec)
+            for(auto i = start; i < line.size(); ++i)
+                line[i] = line[i] == '/'? '\\' : (char)toupper((unsigned char)line[i]);
+#endif
 
         return true;
     }

@@ -243,15 +243,27 @@ void ProcessGtaDatEntries()
 static void CollectLevelEntries(const char* filename)
 {
     static auto NvFOpen  = ml::sym<void*(const char*)>("_Z7NvFOpenPKc");
-    static auto NvFGets  = ml::sym<char*(char*, int, void*)>("_Z7NvFGetsPciPv");
+    static auto NvFSize  = ml::sym<long(void*)>("_Z7NvFSizePv");
+    static auto NvFRead  = ml::sym<size_t(void*, size_t, size_t, void*)>("_Z7NvFReadPvmmS_");
     static auto NvFClose = ml::sym<void(void*)>("_Z8NvFClosePv");
     plugin_ptr->Log("Preloading level file \"%s\"", filename);
 
-    void* f = (NvFOpen && NvFGets && NvFClose) ? NvFOpen(filename) : nullptr;
+    // open it as the game does ("data/gta.dat"), so path-matched overrides like the merged gta.dat apply
+    std::string path = filename;
+    for(auto& c : path) c = (c == '\\')? '/' : (char)tolower((unsigned char)c);
+    void* f = (NvFOpen && NvFSize && NvFRead && NvFClose) ? NvFOpen(path.c_str()) : nullptr;
     if(!f) return;
-    char buf[512];
-    while(char* line = NvFGets(buf, sizeof(buf), f))
+    // read it whole: NvFGets never returns null at the end of an APK asset (NvAPKGets), so a gets loop never ends
+    long size = NvFSize(f);
+    std::string text(size > 0 ? size_t(size) : 0, '\0');
+    text.resize(NvFRead(text.data(), 1, text.size(), f));
+    NvFClose(f);
+    for(size_t pos = 0, end; pos < text.size(); pos = end + 1)
     {
+        end = text.find('\n', pos);
+        if(end == text.npos) end = text.size();
+        std::string str = text.substr(pos, end - pos);
+        char* line = str.data();
         while(*line == ' ' || *line == '\t') ++line;
         line[strcspn(line, "\r\n")] = 0;
         if(line[0] == '#' || line[0] == 0) continue;
@@ -265,7 +277,6 @@ static void CollectLevelEntries(const char* filename)
         auto skip = it->second.length() + (it->first == LineType::COLFILE? 3 : 1);
         if(strlen(line) > skip) entries.emplace(it->first, modloader::NormalizePath(std::string(line + skip)));
     }
-    NvFClose(f);
 }
 
 void LazyGtaDatPatch()
