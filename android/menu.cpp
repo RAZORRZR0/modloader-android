@@ -5,6 +5,9 @@
 //        -> Mods page: one row per mod (state and priority) -> mod page: Enabled, Priority, Raise/Lower priority,
 //           Settings <ini> (ini editor)
 //        -> Debug page: time, freeze time, weather, freeze weather, the game's cheats, spawn a car
+// SelectScreen shrinks every row to fit the screen. Our screens instead keep the game's row size and scroll: they get
+// their own copy of the CharSelectScreen vtable whose scroll methods (as KeyboardControlsScreen's) clip the list and
+// move it with a drag; a drag's release doesn't run the row under the finger.
 // Rows are ActionSelections (tap/select runs a callback) with their own vtable copy whose Render draws a title on the
 // left and a value on the right, the same two MenuScreen::DrawTextDirect calls SettingSelection::Render makes.
 // Changes go through the loader's profile and Save*Config, as on PC, and apply at the next game start
@@ -49,6 +52,9 @@ namespace
                            float x, float y, float w, float h, bool, int*);
     const char16_t* (*CText_Get)(void* self, const char* key);
     uint8_t* gMobileMenu;
+    int* lastDevice;                  // gMobileMenu's touch state of this device: +0xb0 + 4n state, +0x90 + 8n x, y
+    uint32_t (*OS_ScreenGetWidth)();
+    uint32_t (*OS_ScreenGetHeight)();
 
     constexpr size_t kScreenSize = 0x60;
     std::unordered_map<std::string, text> g_text;     // our GXT keys
@@ -84,10 +90,75 @@ namespace
     int g_next_id;
     void* g_vtable[11];                     // copy of the ActionSelection vtable (offset-to-top, typeinfo, 9 methods)
 
+    // ---- Scrolling ----
+    constexpr int kVisibleRows = 9;   // as many rows as SelectScreen fits before it starts shrinking them
+    struct Scroll { float y = 0, pressY = 0, lastY = 0; bool pressed = false, dragged = false; int selected = -1; };
+    std::unordered_map<void*, Scroll> g_scroll;   // screen -> its scroll state
+    void* g_screen_vtable[24];                    // CharSelectScreen's (offset-to-top, typeinfo, 22 methods)
+    void* g_screen_orig[24];
+    struct ScissorRect { float left, bottom, right, top; };   // as SelectScreen::GetScissorRect returns it, in pixels
+
+    template<class F> F Orig(int slot) { return (F)g_screen_orig[2 + slot / 8]; }
+    float StartY(void* s) { return Orig<float (*)(void*)>(0x88)(s); }
+    float EndY(void* s)   { return Orig<float (*)(void*)>(0x98)(s); }
+    uint32_t Count(void* s) { return *(uint32_t*)((uint8_t*)s + 0x24); }
+    int& Selected(void* s)  { return *(int*)((uint8_t*)s + 0x40); }
+    bool Scrolls(void* s)   { return Count(s) > kVisibleRows; }
+
+    float ScreenYSize(void* s, int) { return (EndY(s) - StartY(s)) / kVisibleRows; }
+    float ScreenScrollY(void* s)    { return g_scroll[s].y; }
+    bool ScreenIsScrolling(void* s) { return g_scroll[s].dragged; }
+    ScissorRect ScreenScissor(void* s)
+    {
+        if (!Scrolls(s)) return {};   // no clipping, as SelectScreen
+        const float h = OS_ScreenGetHeight() / 480.0f, top = StartY(s) * h;
+        return { 0, top + (EndY(s) - StartY(s)) * h, float(OS_ScreenGetWidth()), top };
+    }
+
+    void ScreenUpdate(void* s, float dt)
+    {
+        Orig<void (*)(void*, float)>(0x10)(s, dt);
+        Scroll& sc = g_scroll[s];
+        const int dev = *lastDevice, state = *(int*)(gMobileMenu + 0xb0 + 4 * dev);
+        const float y = *(float*)(gMobileMenu + 0x94 + 8 * dev), row = ScreenYSize(s, 0);
+        if (state == 2)   // pressed: a drag may start, if it's on the list
+        {
+            sc.pressed = y >= StartY(s) && y <= EndY(s);
+            sc.pressY = sc.lastY = y; sc.dragged = false;
+        }
+        else if (state == 3 && sc.pressed)   // held
+        {
+            if (std::fabs(y - sc.pressY) > row * 0.5f) sc.dragged = true;
+            if (sc.dragged) sc.y += y - sc.lastY;
+            sc.lastY = y;
+        }
+        else if (state != 3) sc.pressed = sc.dragged = false;   // the release was handled in Update above
+        // a pad or keyboard selection that left the view brings it back
+        const int sel = Selected(s);
+        if (sel != sc.selected && sel >= 0 && !sc.pressed)
+        {
+            const float top = sel * row + sc.y, view = EndY(s) - StartY(s);
+            if (top < 0) sc.y -= top;
+            else if (top + row > view) sc.y -= top + row - view;
+        }
+        sc.selected = sel;
+        sc.y = std::max(std::min(sc.y, 0.0f), std::min(0.0f, (EndY(s) - StartY(s)) - row * Count(s)));
+    }
+
+    void ScreenDestroy(void* s) { g_scroll.erase(s); Orig<void (*)(void*)>(0x0)(s); }
+    void ScreenDelete(void* s)  { g_scroll.erase(s); Orig<void (*)(void*)>(0x8)(s); }
+
     void OnRow(void*, int id)
     {
         auto it = g_rows.find(id);
         if (it != g_rows.end() && it->second->action) it->second->action();
+    }
+
+    void (*Row_HandleInput)(Row*, void*, float);
+    void RowHandleInput(Row* r, void* screen, float dt)
+    {
+        if (auto it = g_scroll.find(screen); it != g_scroll.end() && it->second.dragged) return;
+        Row_HandleInput(r, screen, dt);
     }
 
     void RowDestroy(Row* r)  { g_rows.erase(r->arg); r->~Row(); }
@@ -121,6 +192,7 @@ namespace
         g_text[key] = u16(title);
         void* s = game_new(kScreenSize);
         CharSelectScreen_ctor(s, key, true);
+        *(void**)s = &g_screen_vtable[2];
         return s;
     }
 
@@ -275,6 +347,21 @@ namespace
         return v.size() > 14 ? v.substr(0, 13) + "~" : v;
     }
 
+    // "FastRenderQueue" -> "Fast Render Queue", "OffsetX" -> "Offset X": the rows are shown in capitals
+    std::string Words(const std::string& key)
+    {
+        std::string out;
+        for (size_t i = 0; i < key.size(); i++)
+        {
+            const unsigned char c = key[i], p = i ? key[i - 1] : 0, n = i + 1 < key.size() ? key[i + 1] : 0;
+            const bool upper = isupper(c), split = (upper && (islower(p) || (isupper(p) && islower(n)))) ||
+                                                   (isdigit(c) && isalpha(p));
+            if (split) out += ' ';
+            out += c == '_' ? ' ' : char(c);
+        }
+        return out;
+    }
+
     void OpenIniPage(const std::string& path, const std::string& name)
     {
         auto ini = LoadIni(path);
@@ -298,7 +385,7 @@ namespace
                     k.vlen = n.size();
                     if (!ini->save()) loader.Log("Warning: menu: could not write \"%s\".", ini->path.c_str());
                 };
-            AddRow(page, k.key, value, act);
+            AddRow(page, Words(k.key), value, act);
         }
         AddRow(page, "Saved at once, most mods read it at start", nullptr, nullptr);
         Open(page);
@@ -465,13 +552,15 @@ namespace
 void Loader::StartupMenu()
 {
     if (!this->bEnableMenu) return;
-    void* vt = nullptr;
+    void* vt = nullptr, *svt = nullptr;
     bool ok = sym(game_new, "_Znwm") && sym(game_delete, "_ZdlPvm")
         && sym(FlowScreen_AddItem, "_ZN10FlowScreen7AddItemEPKcS1_PFvvE")
         && sym(CharSelectScreen_ctor, "_ZN16CharSelectScreenC2EPKcb")
         && sym(SelectScreen_AddItem, "_ZN12SelectScreen7AddItemEPNS_13MenuSelectionE")
         && sym(MobileMenu_ProcessPending, "_ZN10MobileMenu14ProcessPendingEv")
         && sym(DrawTextDirect, "_ZN10MenuScreen14DrawTextDirectEPs9TextAligni5CRGBAb9CVector2DS3_bPi")
+        && sym(OS_ScreenGetWidth, "_Z17OS_ScreenGetWidthv") && sym(OS_ScreenGetHeight, "_Z18OS_ScreenGetHeightv")
+        && (lastDevice = ml::sym<int>("lastDevice")) && (svt = ml::sym("_ZTV16CharSelectScreen"))
         && (gMobileMenu = ml::sym<uint8_t>("gMobileMenu"))
         && (vt = ml::sym("_ZTVN12SelectScreen15ActionSelectionE"));
     if (!ok) { Log("Warning: menu: game symbols not found; the Mod Loader menu is disabled."); return; }
@@ -481,6 +570,14 @@ void Loader::StartupMenu()
     g_vtable[2 + 1] = (void*)&RowDelete;
     g_vtable[2 + 2] = (void*)&RowRender;
     g_vtable[2 + 5] = (void*)&RowTitle;
+    Row_HandleInput = (decltype(Row_HandleInput))g_vtable[2 + 6];
+    g_vtable[2 + 6] = (void*)&RowHandleInput;
+
+    memcpy(g_screen_orig, svt, sizeof(g_screen_orig));
+    memcpy(g_screen_vtable, svt, sizeof(g_screen_vtable));
+    auto slot = [](int offset, auto fn) { g_screen_vtable[2 + offset / 8] = (void*)fn; };
+    slot(0x00, &ScreenDestroy); slot(0x08, &ScreenDelete); slot(0x10, &ScreenUpdate);
+    slot(0x80, &ScreenScrollY); slot(0x90, &ScreenYSize); slot(0xa0, &ScreenScissor); slot(0xa8, &ScreenIsScrolling);
     g_text["ML_FEO"] = u16("Mod Loader");
 
     if (!ml::hook("_ZN5CText3GetEPKc", &GetText, &CText_Get)
