@@ -12,6 +12,10 @@
 #include <fnmatch.h>
 #include <sys/stat.h>
 #include <cstdio>
+#include <cmath>
+#include <cstring>
+#include <algorithm>
+#include <vector>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -171,6 +175,89 @@ namespace
         if (!name || strlen(name) >= sizeof full - 1) { out[0] = 0; *damaged = false; return; }
         GetNameAndDamage_orig(name, full, damaged);
         snprintf(out, 21, "%s", full);
+    }
+
+    // CFileLoader::LoadCollisionModel reads version-1 (COLL) collision models. The mobile game keeps collision vertices
+    // as 16-bit fixed point (6 bytes, 1/128 m) and allocates that, but this loader copies the file's 12-byte float
+    // vertices into it: a heap overflow (Project Props' tyre1) that crashed the game minutes later in unrelated code
+    // (the GL driver, Java). Its faces are written in a layout the game does not read either. Each version-1 model is
+    // rewritten here as COL3 and handed to the game's COL3 loader, which keeps the file layout as it is.
+    void (*LoadCollisionModel_orig)(uint8_t*, void*, const char*);
+    void (*LoadCollisionModelVer3)(uint8_t*, uint32_t, void*, const char*);
+
+    // `col1` is the entry past its tag, size, name and id: bounds (radius, center, min, max), then the counted lists
+    std::vector<uint8_t> Col1ToCol3(const uint8_t* col1, const char* name)
+    {
+        size_t in = 0;
+        auto next = [&](size_t bytes) { const uint8_t* p = col1 + in; in += bytes; return p; };
+        auto count = [&] { uint32_t n; memcpy(&n, next(4), 4); return n; };
+        float bounds[10];   // radius, center, min, max
+        memcpy(bounds, next(40), 40);
+
+        std::vector<uint8_t> spheres, boxes, verts, faces;
+        auto put = [](std::vector<uint8_t>& v, const void* p, size_t n) { v.insert(v.end(), (const uint8_t*)p, (const uint8_t*)p + n); };
+        const uint32_t nSpheres = count();
+        for (uint32_t i = 0; i < nSpheres; i++)
+        {
+            const uint8_t* s = next(20);   // radius, center, surface -> center, radius, surface
+            put(spheres, s + 4, 12); put(spheres, s, 4); put(spheres, s + 16, 4);
+        }
+        next(24 * count());   // lines: the game has none since version 2
+        const uint32_t nBoxes = count();
+        put(boxes, next(28 * nBoxes), 28 * nBoxes);
+        const uint32_t nVerts = count();
+        bool clamped = false;
+        for (uint32_t i = 0; i < nVerts; i++)
+        {
+            float f[3]; memcpy(f, next(12), 12);
+            for (float c : f)
+            {
+                const float fixed = std::round(c * 128.0f);
+                clamped |= !(fixed >= -32768.0f && fixed <= 32767.0f);
+                const int16_t v = (int16_t)std::clamp(std::isfinite(fixed) ? fixed : 0.0f, -32768.0f, 32767.0f);
+                put(verts, &v, 2);
+            }
+        }
+        if (verts.size() % 4) verts.resize(verts.size() + 2);   // the faces start 4-aligned
+        const uint32_t nFaces = count();
+        for (uint32_t i = 0; i < nFaces; i++)
+        {
+            const uint8_t* f = next(16);   // u32 a, b, c; material, flag, brightness, light -> u16 a, b, c; material, light
+            for (int k = 0; k < 3; k++) { uint32_t index; memcpy(&index, f + 4 * k, 4); const uint16_t i16 = (uint16_t)index; put(faces, &i16, 2); }
+            put(faces, f + 12, 1); put(faces, f + 15, 1);
+        }
+        if (clamped) plugin_ptr->Log("Warning: collision model \"%s\" has vertices past 256 m; they were clamped.", name);
+
+        // The COL3 header; its offsets count from just after the tag, as in a .col file
+        std::vector<uint8_t> out(120, 0);
+        memcpy(out.data(), "COL3", 4);
+        const float col3Bounds[10] = { bounds[4], bounds[5], bounds[6], bounds[7], bounds[8], bounds[9],
+                                       bounds[1], bounds[2], bounds[3], bounds[0] };   // min, max, center, radius
+        memcpy(&out[32], col3Bounds, 40);
+        const uint16_t counts[3] = { (uint16_t)std::min(nSpheres, 0xFFFFu), (uint16_t)std::min(nBoxes, 0xFFFFu), (uint16_t)std::min(nFaces, 0xFFFFu) };
+        memcpy(&out[72], counts, 6);
+        const uint32_t flags = (nSpheres || nBoxes || nFaces) ? 2 : 0;   // 2: not empty
+        memcpy(&out[80], &flags, 4);
+        const uint32_t oSpheres = 116, oBoxes = oSpheres + (uint32_t)spheres.size(), oVerts = oBoxes + (uint32_t)boxes.size(),
+                       oFaces = oVerts + (uint32_t)verts.size();
+        const uint32_t offsets[6] = { nSpheres ? oSpheres : 0, nBoxes ? oBoxes : 0, 0, nVerts ? oVerts : 0, nFaces ? oFaces : 0, 0 };
+        memcpy(&out[84], offsets, 24);
+        out.insert(out.end(), spheres.begin(), spheres.end());
+        out.insert(out.end(), boxes.begin(), boxes.end());
+        out.insert(out.end(), verts.begin(), verts.end());
+        out.insert(out.end(), faces.begin(), faces.end());
+        const uint32_t size = (uint32_t)out.size() - 8;
+        memcpy(&out[4], &size, 4);
+        return out;
+    }
+
+    void LoadCollisionModel_hook(uint8_t* col1, void* model, const char* name)
+    {
+        std::vector<uint8_t> col3 = Col1ToCol3(col1, name ? name : "");
+        // The game's COL3 loader takes the entry from its bounds (+32) and the size past them, as LoadCollisionFile does
+        LoadCollisionModelVer3(col3.data() + 32, (uint32_t)col3.size() - 32, model, name);
+        static int logged;
+        if (logged++ < 20) plugin_ptr->Log("Collision model \"%s\" (version 1) loaded as COL3.", name ? name : "");
     }
 
     bool better(const modloader::file* a, const modloader::file* b);
@@ -482,6 +569,9 @@ class StreamPlugin : public modloader::basic_plugin
                 g_tex_layout_ok = false, Log("Warning: could not hook the texture database; texture replacement disabled.");
             if (!ml::hook("_Z16GetNameAndDamagePKcPcRb", &GetNameAndDamage_hook, &GetNameAndDamage_orig))
                 Log("Warning: could not hook GetNameAndDamage; long frame names in models can crash the game.");
+            LoadCollisionModelVer3 = ml::sym<void(uint8_t*, uint32_t, void*, const char*)>("_ZN11CFileLoader22LoadCollisionModelVer3EPhjR9CColModelPKc");
+            if (!LoadCollisionModelVer3 || !ml::hook("_ZN11CFileLoader18LoadCollisionModelEPhR9CColModelPKc", &LoadCollisionModel_hook, &LoadCollisionModel_orig))
+                Log("Warning: could not fix the version-1 collision loader; mods with COLL models can crash the game.");
             return ml::hook("_ZN10CStreaming15LoadCdDirectoryEPKci", &LoadCdDirectory_hook, &LoadCdDirectory_orig);
         }
 
