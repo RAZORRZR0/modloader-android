@@ -8,6 +8,7 @@
 //  - PC .asi/.dll files are claimed only to tell the user they can't run here.
 // CLEO scripts (.cs/.cm) are not handled: CLEO Android is a separate runtime.
 #include <stdinc.hpp>
+#include <ml_android.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <sys/stat.h>
@@ -126,9 +127,11 @@ class AsiPlugin : public modloader::basic_plugin
             }
 
             // The plugin's own folder (its copy runs from the private dir), for its config: getenv("ML_PLUGIN_DIR") in its constructors
-            setenv("ML_PLUGIN_DIR", src.substr(0, src.rfind('/')).c_str(), 1);
+            const std::string pluginDir = src.substr(0, src.rfind('/'));
+            setenv("ML_PLUGIN_DIR", pluginDir.c_str(), 1);
             void* h = dlopen(dst.c_str(), RTLD_NOW);
             unsetenv("ML_PLUGIN_DIR");
+            if (h) ml_watch_plugin(pluginDir.c_str(), h);   // live settings (ml_android.h)
             if (!h)
             {
                 Log("Error: failed to load \"%s\": %s", f.filedir(), dlerror());

@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <mutex>
 #include <jni.h>
+#include <ml_android.h>
 
 // android/java/input.dex (ml.Input: the keyboard dialog and the restart), built by tools/build_input_dex.sh
 asm(".section .rodata\n.balign 8\n.global ml_input_dex\nml_input_dex:\n.incbin \"" ML_INPUT_DEX "\"\n"
@@ -450,6 +451,13 @@ namespace
         return out;
     }
 
+    // The restart row: whether a change made since the start needs one (for `dir`'s plugin, or any if empty)
+    void AddRestartRow(void* page, const std::string& dir = "")
+    {
+        AddRow(page, "Restart game", [dir] { return ml_restart_needed(dir.empty() ? nullptr : dir.c_str()) ? "Needed" : "Not needed"; },
+               RestartGame);
+    }
+
     void OpenIniPage(const std::string& path, const std::string& name)
     {
         auto ini = LoadIni(path);
@@ -469,6 +477,7 @@ namespace
                 ini->lines[k.line].replace(k.vpos, k.vlen, n);
                 k.vlen = n.size();
                 if (!ini->save()) loader.Log("Warning: menu: could not write \"%s\".", ini->path.c_str());
+                else ml_config_written(ini->path.c_str());   // applied now if its plugin takes live settings
             };
             std::function<void()> act;
             if (!NextValue(k, ini->value(k)).empty())
@@ -499,7 +508,7 @@ namespace
                 };
             AddRow(page, Words(k.key), value, act);
         }
-        AddRow(page, "Restart game to apply", nullptr, RestartGame);
+        AddRestartRow(page, path);
         Open(page);
     }
 
@@ -536,13 +545,13 @@ namespace
         void* page = NewPage("ML_MOD", title);
         AddRow(page, "Enabled", [&prof, name] { return on_off(!prof.IsOnIgnoringList(name)); }, [&prof, name] {
             if (prof.IsOnIgnoringList(name)) prof.UnignoreMod(name); else prof.IgnoreMod(name);
-            loader.SaveFolderConfig();
+            loader.SaveFolderConfig(); ml_need_restart();
         });
         AddRow(page, "Priority", [&prof, name] { return std::to_string(prof.GetPriority(name)); }, nullptr);
         auto step = [&prof, name, mod](int d) {
             int limit = mod->Parent().GetPriorityLimit();
             prof.SetPriority(name, std::max(1, std::min(limit, prof.GetPriority(name) + d)));
-            loader.SaveFolderConfig();
+            loader.SaveFolderConfig(); ml_need_restart();
         };
         AddRow(page, "Raise priority +5", nullptr, [step] { step(5); });
         AddRow(page, "Lower priority -5", nullptr, [step] { step(-5); });
@@ -552,7 +561,7 @@ namespace
             for (auto& c : shown) c = (char)toupper((unsigned char)c);
             AddRow(page, "Settings " + ini.second, nullptr, [ini, shown] { OpenIniPage(ini.first, shown); });
         }
-        AddRow(page, "Restart game to apply", nullptr, RestartGame);
+        AddRestartRow(page);
         Open(page);
     }
 
@@ -639,16 +648,16 @@ namespace
         AddRow(page, "Load mods", [] { return on_off(!TheMenu::mods().Profile().IsIgnoringAll()); }, [] {
             auto& p = TheMenu::mods().Profile();
             p.SetIgnoreAll(!p.IsIgnoringAll());
-            loader.SaveFolderConfig();
+            loader.SaveFolderConfig(); ml_need_restart();
         });
         AddRow(page, "Plugins", [] { return on_off(TheMenu::plugins()); },
-               [] { TheMenu::plugins() = !TheMenu::plugins(); loader.SaveBasicConfig(); });
+               [] { TheMenu::plugins() = !TheMenu::plugins(); loader.SaveBasicConfig(); ml_need_restart(); });
         AddRow(page, "Log", [] { return on_off(TheMenu::log()); },
                [] { TheMenu::log() = !TheMenu::log(); loader.SaveBasicConfig(); });
         AddRow(page, "Log file opens", [] { return on_off(ml_get_fileopen_trace()); },
                [] { ml_set_fileopen_trace(!ml_get_fileopen_trace()); loader.SaveBasicConfig(); });
         AddRow(page, "Debug", nullptr, OpenDebugPage);
-        AddRow(page, "Restart game to apply", nullptr, RestartGame);
+        AddRestartRow(page);
         Open(page);
     }
 

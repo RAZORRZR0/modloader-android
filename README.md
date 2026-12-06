@@ -33,19 +33,43 @@ packs made that way (for example a `texdb/` texture pack or `data/` files). A fi
 Options has a **Mod Loader** tile, the Android counterpart of the PC menu. It is built from the game's own menu screens,
 so it looks and works like the other options pages (touch or controller).
 
-- **Mod Loader:** Mods, Load mods, Plugins, Log, Log file opens, Debug.
+- **Mod Loader:** Mods, Load mods, Plugins, Log, Log file opens, Debug, Restart game.
 - **Mods:** every mod with its state and priority. Tap one to turn it on or off or to change its priority, or to
-  edit its `.ini` files. A tap toggles 0/1 and true/false; a `{a|b|c}`, `{0=Off|1=On}` or `{min..max}` in the
-  key's comment gives the values to step through. Other values are shown but not editable.
+  edit its `.ini` files. A tap toggles 0/1 and true/false, and steps through a `{a|b|c}` or `{0=Off|1=On}` in the
+  key's comment; numbers and text open Android's keyboard (a `{min..max}` in the comment limits the number).
+- **Restart game** (on each page) says whether a change made since the start still needs a restart, and restarts
+  the game when tapped.
 - **Debug:** set the time, freeze time, set or freeze the weather, and the game's cheats (health, armour and money,
   weapons, wanted level up and down, invincibility, never wanted, jetpack), and a car spawned in front of the
   player. These apply at once.
 
-Changes are saved to `modloader.ini` and `.data/config.ini`, as on PC, and apply when the game next starts.
+Changes are saved to `modloader.ini` and `.data/config.ini`, as on PC. Mods turned on or off, priorities, Load mods
+and Plugins apply when the game next starts; a plugin's settings apply at once where the plugin supports it (below).
 Set `EnableMenu = false` in `.data/config.ini` to hide the tile.
 
+### Live settings (for plugin authors)
+
+PerfBoost, PerfOverlay, Project2DFX and SkyGFX take their setting changes while the game runs, and new plugins should
+too (Open Limit Adjuster sizes the game's pools at startup, so its settings always need a restart). A plugin exports
+
+```c
+extern "C" __attribute__((visibility("default"))) int ML_ConfigChanged(const char* ini);
+```
+
+and Mod Loader calls it on the game's main thread, between frames, whenever an `.ini` in the plugin's folder is
+written: at once when the menu writes it, within a second when another app does. `ini` is the file's absolute path
+(`ML_PLUGIN_DIR` is only set while the plugin loads). The plugin reads the file again and applies what it can, and
+returns 0 if every value now in the file has taken effect, or 1 if some take effect only at the next start. The menu's
+Restart game row shows that answer, and the log has a line for each change. A plugin without the function still loads;
+any change to its settings then shows as needing a restart.
+
+The usual shape: keep a copy of the settings that only work at startup (ones that size a pool, build a shader or
+install a hook), and after reading the file put those back, returning 1 if any differed. Install hooks whose effect a
+setting turns off whatever the setting is at startup, and make them do nothing when it's off, so it can be turned on
+later. The C declarations are in `compat/ml_android.h`.
+
 Limits:
-- Changes need a game restart.
+- Mod files (models, textures, data, sounds) are read at startup: adding, changing or removing them needs a restart.
 - PC `.asi`, `.dll` and `.cleo` plugins can't run on Android. The log names them.
 - WAV sounds must be mono 16-bit PCM, and stream tracks must be MP3.
 - 4-bit palette textures are skipped.
