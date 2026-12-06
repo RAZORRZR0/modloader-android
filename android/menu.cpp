@@ -26,6 +26,13 @@
 #include <cmath>
 #include <memory>
 #include <algorithm>
+#include <mutex>
+#include <jni.h>
+
+// android/java/input.dex (ml.Input: the keyboard dialog and the restart), built by tools/build_input_dex.sh
+asm(".section .rodata\n.balign 8\n.global ml_input_dex\nml_input_dex:\n.incbin \"" ML_INPUT_DEX "\"\n"
+    ".global ml_input_dex_end\nml_input_dex_end:\n.previous");
+extern "C" const char ml_input_dex[], ml_input_dex_end[];
 
 // Upstream's friend of Loader (the PC menu class); here only the access the pages need
 class TheMenu
@@ -74,6 +81,79 @@ namespace
         return CText_Get(self, key);
     }
 
+    // ---- Java: Android's keyboard in a dialog, and restarting the game (ml.Input) ----
+    JNIEnv* (*GetJNIEnv)();
+    jclass g_input;
+    jmethodID g_input_show, g_input_restart;
+    std::mutex g_results_lock;
+    std::vector<std::pair<int, std::string>> g_results;              // entered on the UI thread
+    std::unordered_map<int, std::function<void(const std::string&)>> g_prompts;   // applied on the game thread
+    int g_next_prompt;
+
+    void JNICALL OnInputResult(JNIEnv* env, jclass, jint id, jstring text)
+    {
+        const char* c = env->GetStringUTFChars(text, nullptr);
+        std::lock_guard<std::mutex> l(g_results_lock);
+        g_results.emplace_back(id, c ? c : "");
+        if (c) env->ReleaseStringUTFChars(text, c);
+    }
+
+    bool JavaFailed(JNIEnv* env, const char* what)
+    {
+        if (!env->ExceptionCheck()) return false;
+        env->ExceptionDescribe(); env->ExceptionClear();
+        loader.Log("Warning: menu: %s failed (Java exception, see logcat).", what);
+        return true;
+    }
+
+    JNIEnv* InputClass()
+    {
+        JNIEnv* env = GetJNIEnv ? GetJNIEnv() : nullptr;
+        if (!env || g_input) return g_input ? env : nullptr;
+        jobject buf = env->NewDirectByteBuffer((void*)ml_input_dex, ml_input_dex_end - ml_input_dex);
+        jclass cl = env->FindClass("java/lang/ClassLoader");
+        jobject parent = env->CallStaticObjectMethod(cl, env->GetStaticMethodID(cl, "getSystemClassLoader", "()Ljava/lang/ClassLoader;"));
+        jclass mem = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+        jobject loader_ = JavaFailed(env, "dex") ? nullptr :
+            env->NewObject(mem, env->GetMethodID(mem, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"), buf, parent);
+        jstring name = env->NewStringUTF("ml.Input");
+        jobject c = loader_ && !JavaFailed(env, "dex loader") ?
+            env->CallObjectMethod(loader_, env->GetMethodID(cl, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"), name) : nullptr;
+        if (!c || JavaFailed(env, "ml.Input")) return nullptr;
+        JNINativeMethod m{ (char*)"onResult", (char*)"(ILjava/lang/String;)V", (void*)&OnInputResult };
+        g_input_show = env->GetStaticMethodID((jclass)c, "show", "(Ljava/lang/String;Ljava/lang/String;II)V");
+        g_input_restart = env->GetStaticMethodID((jclass)c, "restart", "()V");
+        if (env->RegisterNatives((jclass)c, &m, 1) != 0 || JavaFailed(env, "ml.Input natives")) return nullptr;
+        g_input = (jclass)env->NewGlobalRef(c);
+        return env;
+    }
+
+    // kind: 0 text, 1 integer, 2 decimal. done runs on the game thread with what was entered
+    void Prompt(const std::string& title, const std::string& value, int kind, std::function<void(const std::string&)> done)
+    {
+        JNIEnv* env = InputClass();
+        if (!env) return;
+        const int id = ++g_next_prompt;
+        g_prompts[id] = std::move(done);
+        jstring t = env->NewStringUTF(title.c_str()), v = env->NewStringUTF(value.c_str());
+        env->CallStaticVoidMethod(g_input, g_input_show, t, v, id, kind);
+        JavaFailed(env, "keyboard");
+        env->DeleteLocalRef(t); env->DeleteLocalRef(v);
+    }
+
+    void RunPromptResults()
+    {
+        std::vector<std::pair<int, std::string>> done;
+        { std::lock_guard<std::mutex> l(g_results_lock); done.swap(g_results); }
+        for (auto& [id, text] : done)
+            if (auto it = g_prompts.find(id); it != g_prompts.end()) { it->second(text); g_prompts.erase(it); }
+    }
+
+    void RestartGame()
+    {
+        if (JNIEnv* env = InputClass()) { env->CallStaticVoidMethod(g_input, g_input_restart); JavaFailed(env, "restart"); }
+    }
+
     struct Row
     {
         void* const* vptr;                  // ActionSelection layout, read by its HandleInput
@@ -118,6 +198,7 @@ namespace
     void ScreenUpdate(void* s, float dt)
     {
         Orig<void (*)(void*, float)>(0x10)(s, dt);
+        RunPromptResults();
         Scroll& sc = g_scroll[s];
         const int dev = *lastDevice, state = *(int*)(gMobileMenu + 0xb0 + 4 * dev);
         const float y = *(float*)(gMobileMenu + 0x94 + 8 * dev), row = ScreenYSize(s, 0);
@@ -223,6 +304,7 @@ namespace
         std::string section, key;
         std::vector<std::pair<std::string, std::string>> options;   // value, label
         double lo = 0, hi = 0; bool range = false, real = false;
+        bool number = false;                // a 0/1 that the comments show takes other numbers too (a corner 0-3)
     };
     struct Ini
     {
@@ -309,6 +391,11 @@ namespace
             k.vpos = vs; k.vlen = ve - vs;
             ParseSpec(k, cm == std::string::npos ? "" : l.substr(cm));
             if (k.options.empty() && !k.range) ParseSpec(k, above);
+            // shortcut: a lone digit 2-9 in the comments ("2 bottom left") marks a number; misses "0 to 10"
+            const std::string notes = above + (cm == std::string::npos ? "" : l.substr(cm));
+            for (size_t c = 0; c < notes.size() && !k.number; c++)
+                k.number = notes[c] >= '2' && notes[c] <= '9' && (c == 0 || !isalnum((unsigned char)notes[c - 1]) && notes[c - 1] != '.') &&
+                           (c + 1 == notes.size() || !isalnum((unsigned char)notes[c + 1]) && notes[c + 1] != '.' && notes[c + 1] != '%');
             above.clear();
             ini->keys.push_back(std::move(k));
         }
@@ -324,6 +411,7 @@ namespace
                 if (!strcasecmp(k.options[i].first.c_str(), v.c_str())) return k.options[(i + 1) % k.options.size()].first;
             return k.options[0].first;
         }
+        if (k.range || k.number) return "";   // typed on the keyboard
         if (k.range)
         {
             double step = k.real ? (k.hi - k.lo) / 10 : std::max(1.0, std::floor((k.hi - k.lo) / 16));
@@ -343,7 +431,7 @@ namespace
     std::string Label(const IniKey& k, const std::string& v)
     {
         for (auto& o : k.options) if (!strcasecmp(o.first.c_str(), v.c_str())) return o.second;
-        if (k.options.empty() && !k.range && (v == "0" || v == "1")) return v == "1" ? "On" : "Off";
+        if (k.options.empty() && !k.range && !k.number && (v == "0" || v == "1")) return v == "1" ? "On" : "Off";
         return v.size() > 14 ? v.substr(0, 13) + "~" : v;
     }
 
@@ -376,18 +464,42 @@ namespace
             const IniKey& k = ini->keys[i];
             if (sections && k.section != section) AddRow(page, "- " + (section = k.section) + " -", nullptr, nullptr);
             auto value = [ini, i] { return Label(ini->keys[i], ini->value(ini->keys[i])); };
+            auto set = [ini, i](const std::string& n) {
+                IniKey& k = ini->keys[i];
+                ini->lines[k.line].replace(k.vpos, k.vlen, n);
+                k.vlen = n.size();
+                if (!ini->save()) loader.Log("Warning: menu: could not write \"%s\".", ini->path.c_str());
+            };
             std::function<void()> act;
             if (!NextValue(k, ini->value(k)).empty())
-                act = [ini, i] {
-                    IniKey& k = ini->keys[i];
-                    std::string n = NextValue(k, ini->value(k));
-                    ini->lines[k.line].replace(k.vpos, k.vlen, n);
-                    k.vlen = n.size();
-                    if (!ini->save()) loader.Log("Warning: menu: could not write \"%s\".", ini->path.c_str());
+                act = [ini, i, set] { set(NextValue(ini->keys[i], ini->value(ini->keys[i]))); };
+            else   // numbers and text: Android's keyboard
+                act = [ini, i, set] {
+                    const IniKey& k = ini->keys[i];
+                    const std::string v = ini->value(k);
+                    char* end;
+                    strtod(v.c_str(), &end);
+                    const bool num = !v.empty() && *end == 0 && v.find_first_of("xX") == std::string::npos &&
+                                     !(v.size() > 1 && v[0] == '0' && v[1] != '.');   // "00000078" is a colour
+                    const int kind = !num && !k.range ? 0 : (k.real || v.find('.') != std::string::npos) ? 2 : 1;
+                    Prompt(Words(k.key), v, kind, [ini, i, set, kind](const std::string& in) {
+                        std::string n = trim(in);
+                        n = n.substr(0, n.find_first_of(";\r\n"));   // one value, no comment
+                        const IniKey& k = ini->keys[i];
+                        if (kind)
+                        {
+                            char* end;
+                            double x = strtod(n.c_str(), &end);
+                            if (n.empty() || *end) return;   // not a number: keep the old value
+                            if (k.range) { x = std::clamp(x, k.lo, k.hi); char b[32];
+                                snprintf(b, sizeof b, kind == 2 ? "%g" : "%.0f", x); n = b; }
+                        }
+                        set(n);
+                    });
                 };
             AddRow(page, Words(k.key), value, act);
         }
-        AddRow(page, "Saved at once, most mods read it at start", nullptr, nullptr);
+        AddRow(page, "Restart game to apply", nullptr, RestartGame);
         Open(page);
     }
 
@@ -440,7 +552,7 @@ namespace
             for (auto& c : shown) c = (char)toupper((unsigned char)c);
             AddRow(page, "Settings " + ini.second, nullptr, [ini, shown] { OpenIniPage(ini.first, shown); });
         }
-        AddRow(page, "Applies when the game starts", nullptr, nullptr);
+        AddRow(page, "Restart game to apply", nullptr, RestartGame);
         Open(page);
     }
 
@@ -536,7 +648,7 @@ namespace
         AddRow(page, "Log file opens", [] { return on_off(ml_get_fileopen_trace()); },
                [] { ml_set_fileopen_trace(!ml_get_fileopen_trace()); loader.SaveBasicConfig(); });
         AddRow(page, "Debug", nullptr, OpenDebugPage);
-        AddRow(page, "Changes apply when the game starts", nullptr, nullptr);
+        AddRow(page, "Restart game to apply", nullptr, RestartGame);
         Open(page);
     }
 
@@ -558,6 +670,7 @@ void Loader::StartupMenu()
         && sym(CharSelectScreen_ctor, "_ZN16CharSelectScreenC2EPKcb")
         && sym(SelectScreen_AddItem, "_ZN12SelectScreen7AddItemEPNS_13MenuSelectionE")
         && sym(MobileMenu_ProcessPending, "_ZN10MobileMenu14ProcessPendingEv")
+        && sym(GetJNIEnv, "_Z24NVThreadGetCurrentJNIEnvv")
         && sym(DrawTextDirect, "_ZN10MenuScreen14DrawTextDirectEPs9TextAligni5CRGBAb9CVector2DS3_bPi")
         && sym(OS_ScreenGetWidth, "_Z17OS_ScreenGetWidthv") && sym(OS_ScreenGetHeight, "_Z18OS_ScreenGetHeightv")
         && (lastDevice = ml::sym<int>("lastDevice")) && (svt = ml::sym("_ZTV16CharSelectScreen"))

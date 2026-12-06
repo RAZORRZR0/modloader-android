@@ -50,6 +50,9 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${UP}/doc/config/
 target_include_directories(modloader PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen
     compat ${UP}/include ${UP}/src/core ${UP}/src/shared ${UP}/deps/utf8-cpp/source)
 target_compile_definitions(modloader PRIVATE MODLOADER_ANDROID=1)
+# ml.Input for the menu, embedded with .incbin (tools/build_input_dex.sh rebuilds it)
+target_compile_definitions(modloader PRIVATE ML_INPUT_DEX="${CMAKE_CURRENT_SOURCE_DIR}/android/java/input.dex")
+set_source_files_properties(android/menu.cpp PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/android/java/input.dex)
 target_compile_options(modloader PRIVATE -include windows.h -fexceptions -frtti -Wno-everything)
 target_link_libraries(modloader shadowhook log android)
 add_dependencies(modloader shadowhook_nothing)
