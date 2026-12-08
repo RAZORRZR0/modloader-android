@@ -3,3 +3,4 @@
 *.apk
 /tools/debug.keystore
 .DS_Store
+/zygisk/out/

@@ -96,8 +96,14 @@ entry of the APK is kept as it was.
 tools/patch_apk.sh base.apk build/ gtasa-modloader.apk
 ```
 
-On a rooted device, `tools/push_libs.sh` copies a fresh build into the installed game without reinstalling it. Set
-`ADB_DEVICE` first.
+### Rooted phones
+
+The Zygisk module loads Mod Loader into the game from the Play Store, unmodified. It needs Magisk with Zygisk, or
+KernelSU/APatch with Zygisk Next. Build it with `zygisk/build.sh` after `build.sh`, install
+`zygisk/out/gtasa-modloader-zygisk.zip` and reboot. `adb logcat -s MLZygisk modloader` shows `Mod Loader loaded`.
+
+On a rooted device with a patched APK, `tools/push_libs.sh` copies a fresh build into the installed game without
+reinstalling it. Set `ADB_DEVICE` first.
 
 No game files are included in this repository. You need your own legal copy of the game.
 
