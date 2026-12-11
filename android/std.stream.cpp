@@ -599,28 +599,18 @@ namespace
         return nullptr;
     }
 
-    // ms_files: 8 entries of { char name[40]; bool load; ...; int handle } (0x30 bytes), as on PC
-    int find_slot(const char* name)
-    {
-        auto* files = ml::sym<char>("_ZN10CStreaming8ms_filesE");
-        for (int i = 0; files && i < 8; ++i)
-            if (!strcasecmp(files + i * 0x30, name)) return i;
-        return -1;
-    }
-
     // CStreaming::Init2 inlines the all-images loop (LoadCdDirectory()), so the per-image call drives everything:
     // slot 0 starts a pass; register our image then and read its directory before the game's first one.
     void prepare_pass()
     {
         g_loaded_mine = false;
         if (g_entries.empty() || !build_img()) return;
-        g_imgslot = find_slot(kImgGamePath);
-        if (g_imgslot < 0)
-        {
-            if (auto add = ml::sym<int(const char*, bool)>("_ZN10CStreaming14AddImageToListEPKcb")) add(kImgGamePath, true);
-            g_imgslot = find_slot(kImgGamePath);
-            if (g_imgslot < 0) plugin_ptr->Log("Error: no free game image slot for the stream image.");
-        }
+        // Registered once: the image list is only cleared by CStreaming::InitImageList, at CGame::Init1. The slot comes
+        // from AddImageToList and not from reading ms_files, which a limit adjuster may move to a larger table.
+        if (g_imgslot >= 0) return;
+        if (auto add = ml::sym<int(const char*, bool)>("_ZN10CStreaming14AddImageToListEPKcb"))
+            if (int slot = add(kImgGamePath, true); slot > 0) g_imgslot = slot;    // 0 is gta3, and also "full"
+        if (g_imgslot < 0) plugin_ptr->Log("Error: no free game image slot for the stream image.");
     }
 
     void LoadCdDirectory_hook(const char* name, int slot)
