@@ -72,12 +72,23 @@ namespace
         return false;
     }
 
+    // The clothes database names a texture twice (vest_vest) where the PC's clothes .txd says vest
+    std::map<std::string, tex_src>::iterator find_texture(const char* name)
+    {
+        std::string key = lower(name);
+        auto it = g_textures.find(key);
+        size_t half = key.size() / 2;
+        if (it == g_textures.end() && key.size() % 2 && key[half] == '_' && !key.compare(0, half, key, half + 1))
+            it = g_textures.find(key.substr(0, half));
+        return it;
+    }
+
     unsigned LoadFullTexture_hook(void* self, unsigned index)
     {
         if (g_tex_layout_ok && !g_textures.empty())
         {
             const char* name = *(const char**)(*(char**)((char*)self + kRtEntries) + size_t(index) * kEntrySize);
-            auto it = name ? g_textures.find(lower(name)) : g_textures.end();
+            auto it = name ? find_texture(name) : g_textures.end();
             if (it != g_textures.end())
             {
                 // RW's file layer opens only the file name (it strips directories): transform() maps it back to the mod file.
@@ -107,6 +118,22 @@ namespace
         return LoadFullTexture_orig(self, index);
     }
 
+    // CClothesBuilder::PlaceTextureOnTopOfTexture blends CJ's clothes textures by reading 4 bytes a pixel, but for a PNG
+    // RenderWare may pick a smaller raster format: reading past it crashed the game. Mod PNGs are made 8888, one level.
+    int (*FindRasterFormat_orig)(void*, int, int*, int*, int*, int*);
+    int FindRasterFormat_hook(void* img, int type, int* w, int* h, int* depth, int* format)
+    {
+        int r = FindRasterFormat_orig(img, type, w, h, depth, format);
+        if (r && t_png && (*depth != 32 || (*format & 0xFF00) != 0x0500))
+        {
+            static int logged;
+            if (logged++ < 5) plugin_ptr->Log("Texture %s: raster format 0x%x (%d bits) made 8888.", t_png->what.c_str(), *format, *depth);
+            *depth = 32;
+            *format = (*format & 0xFF) | 0x0500;    // rwRASTERFORMAT8888, no mipmap flags
+        }
+        return r;
+    }
+
     void GetPNGFilename_hook(void* self, char* out, const char* name)
     {
         if (t_png) strcpy(out, t_png->filename.c_str());
@@ -125,7 +152,7 @@ namespace
     {
         void* tex = GetTexture_orig(name);
         if (tex || !name || !g_tex_layout_ok) return tex;
-        auto it = g_textures.find(lower(name));
+        auto it = find_texture(name);
         if (it == g_textures.end()) return nullptr;
         std::lock_guard<std::mutex> lock(g_newtex_mutex);
         auto made = g_newtex.find(it->first);
@@ -385,18 +412,14 @@ namespace
         fclose(fp);
     }
 
-    // Builds the IMG, or reuses the one from the previous run when no source changed. Returns false on failure.
-    bool build_img()
-    {
-        std::string dir = std::string(plugin_ptr->loader->gamepath) + "modloader/.data/cache/";
-        MakeSureDirectoryExistA(dir.c_str());
-        g_imgpath = dir + "stream.img";
+    // One file of an IMG being written: `bytes` from `src` at `offset`
+    struct img_item { std::string name, src; uint64_t offset, bytes; };
 
-        std::string key;
-        for (auto& [name, e] : g_entries)
-            key += name + "|" + (e.imgsrc.empty() ? e.file->fullpath() : e.imgsrc) + "|" + std::to_string(e.file->size)
-                 + "|" + std::to_string(e.file->time) + "|" + std::to_string(e.offset) + "\n";
-        std::string keypath = dir + "stream.key", old;
+    // Writes a VER2 IMG of `items` (in that order) to `path`, or keeps the one there when `key` (what it was built
+    // from) is unchanged. Returns false on failure.
+    bool write_img(const std::string& path, const std::vector<img_item>& items, const std::string& key)
+    {
+        std::string keypath = path.substr(0, path.size() - 4) + ".key", old;
         if (FILE* k = fopen(keypath.c_str(), "rb"))
         {
             char buf[4096]; size_t r;
@@ -404,59 +427,129 @@ namespace
             fclose(k);
         }
         struct stat st;
-        if (old == key && stat(g_imgpath.c_str(), &st) == 0) return true;
+        if (old == key && stat(path.c_str(), &st) == 0) return true;
 
-        std::string tmp = g_imgpath + ".tmp";
+        std::string tmp = path + ".tmp";
         FILE* out = fopen(tmp.c_str(), "wb");
         if (!out) { plugin_ptr->Log("Error: cannot write \"%s\".", tmp.c_str()); return false; }
 
-        uint32_t n = (uint32_t)g_entries.size();
+        uint32_t n = (uint32_t)items.size();
         uint32_t sector = uint32_t((8 + 32 * size_t(n) + kSector - 1) / kSector);
         std::vector<char> dirbuf(size_t(sector) * kSector, 0);
         memcpy(dirbuf.data(), "VER2", 4); memcpy(dirbuf.data() + 4, &n, 4);
-
-        // First pass: directory; second: data. Sizes in sectors.
-        std::vector<std::pair<const std::string*, entry*>> list;
-        size_t i = 0;
-        for (auto& [name, e] : g_entries)
+        for (size_t i = 0; i < items.size(); ++i)   // the directory; sizes in sectors
         {
-            uint32_t sectors = e.imgsrc.empty() ? uint32_t((e.file->size + kSector - 1) / kSector) : e.size;
-            if (sectors > 0xFFFF) { plugin_ptr->Log("Warning: \"%s\" is too big for an IMG entry.", name.c_str()); sectors = 0; }
-            char* d = dirbuf.data() + 8 + 32 * i++;
+            uint32_t sectors = uint32_t((items[i].bytes + kSector - 1) / kSector);
+            if (sectors > 0xFFFF) { plugin_ptr->Log("Warning: \"%s\" is too big for an IMG entry.", items[i].name.c_str()); sectors = 0; }
+            char* d = dirbuf.data() + 8 + 32 * i;
             uint16_t s16 = (uint16_t)sectors, zero = 0;
             memcpy(d, &sector, 4); memcpy(d + 4, &s16, 2); memcpy(d + 6, &zero, 2);
-            strncpy(d + 8, name.c_str(), 23);
+            strncpy(d + 8, items[i].name.c_str(), 23);
             sector += sectors;
-            list.emplace_back(&name, &e);
         }
         bool ok = fwrite(dirbuf.data(), 1, dirbuf.size(), out) == dirbuf.size();
 
         std::vector<char> buf;
-        for (auto& [name, e] : list)
+        for (auto& it : items)
         {
-            size_t bytes = e->imgsrc.empty() ? size_t(e->file->size) : size_t(e->size) * kSector;
-            size_t padded = (bytes + kSector - 1) / kSector * kSector;
+            size_t padded = size_t((it.bytes + kSector - 1) / kSector * kSector);
             if (padded > 0xFFFF * kSector) continue;
             buf.assign(padded, 0);
-            FILE* in = fopen(e->imgsrc.empty() ? e->file->fullpath().c_str() : e->imgsrc.c_str(), "rb");
-            if (in)
+            if (FILE* in = fopen(it.src.c_str(), "rb"))
             {
-                if (!e->imgsrc.empty()) fseek(in, long(e->offset) * kSector, SEEK_SET);
-                if (fread(buf.data(), 1, bytes, in) != bytes) plugin_ptr->Log("Warning: short read of \"%s\".", name->c_str());
+                fseek(in, long(it.offset), SEEK_SET);
+                if (fread(buf.data(), 1, size_t(it.bytes), in) != it.bytes) plugin_ptr->Log("Warning: short read of \"%s\".", it.name.c_str());
                 fclose(in);
             }
-            else plugin_ptr->Log("Warning: cannot read \"%s\".", name->c_str());
+            else plugin_ptr->Log("Warning: cannot read \"%s\".", it.name.c_str());
             ok = ok && fwrite(buf.data(), 1, padded, out) == padded;
         }
         ok = (fclose(out) == 0) && ok;
-        if (!ok || rename(tmp.c_str(), g_imgpath.c_str()) != 0)
+        if (!ok || rename(tmp.c_str(), path.c_str()) != 0)
         {
-            plugin_ptr->Log("Error: failed to build \"%s\".", g_imgpath.c_str());
+            plugin_ptr->Log("Error: failed to build \"%s\".", path.c_str());
             remove(tmp.c_str());
             return false;
         }
         if (FILE* k = fopen(keypath.c_str(), "wb")) { fwrite(key.data(), 1, key.size(), k); fclose(k); }
-        plugin_ptr->Log("Built stream image with %u entries.", n);
+        plugin_ptr->Log("Built \"%s\" with %u entries.", path.c_str(), n);
+        return true;
+    }
+
+    // A mod's file for an IMG: loose, or an entry of the mod's own .img
+    img_item mod_item(const std::string& name, const entry& e)
+    {
+        if (e.imgsrc.empty()) return { name, e.file->fullpath(), 0, e.file->size };
+        return { name, e.imgsrc, uint64_t(e.offset) * kSector, uint64_t(e.size) * kSector };
+    }
+    std::string mod_key(const std::string& name, const entry& e)
+    {
+        return name + "|" + (e.imgsrc.empty() ? e.file->fullpath() : e.imgsrc) + "|" + std::to_string(e.file->size)
+             + "|" + std::to_string(e.file->time) + "|" + std::to_string(e.offset) + "\n";
+    }
+
+    // Builds the stream IMG, or reuses the one from the previous run when no source changed. Returns false on failure.
+    bool build_img()
+    {
+        std::string dir = std::string(plugin_ptr->loader->gamepath) + "modloader/.data/cache/";
+        MakeSureDirectoryExistA(dir.c_str());
+        g_imgpath = dir + "stream.img";
+        std::string key;
+        std::vector<img_item> items;
+        for (auto& [name, e] : g_entries) { key += mod_key(name, e); items.push_back(mod_item(name, e)); }
+        return write_img(g_imgpath, items, key);
+    }
+
+    // CJ's clothes are the models of TEXDB\PLAYER.IMG, a game image of its own (CClothesBuilder reads its directory,
+    // RequestGeometry streams from its slot). A mod model named like one of them replaces it: the game is given a copy
+    // of the image with the mod's file in its place, the directory and the order kept.
+    const char kPlayerImg[] = "TEXDB\\PLAYER.IMG";
+    std::string g_playerimg;                        // absolute path of the copy, empty: the game's own
+    std::once_flag g_player_once;
+
+    void build_player_img()
+    {
+        const char* stock = ml_original_file(kPlayerImg);
+        std::string orig = stock ? stock : "";
+        FILE* fp = orig.empty() ? nullptr : fopen(orig.c_str(), "rb");
+        if (!fp) { plugin_ptr->Log("Warning: cannot read the game's player.img; clothes from mods are not used."); return; }
+        struct stat st; stat(orig.c_str(), &st);
+        std::vector<img_item> items;
+        std::string key = std::to_string(st.st_size) + "\n";
+        int replaced = 0;
+        char magic[4]; uint32_t n = 0;
+        if (fread(magic, 4, 1, fp) == 1 && !memcmp(magic, "VER2", 4) && fread(&n, 4, 1, fp) == 1)
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                struct { uint32_t off; uint16_t stream, archive; char name[24]; } d;
+                if (fread(&d, sizeof(d), 1, fp) != 1) break;
+                d.name[23] = 0;
+                auto it = g_entries.find(lower(d.name));
+                if (it != g_entries.end())
+                {
+                    items.push_back(mod_item(d.name, it->second));
+                    key += mod_key(d.name, it->second);
+                    plugin_ptr->Log("Clothes: \"%s\" from \"%s\".", d.name, it->second.file->filedir());
+                    ++replaced;
+                }
+                else items.push_back({ d.name, orig, uint64_t(d.off) * kSector, uint64_t(d.archive ? d.archive : d.stream) * kSector });
+            }
+        fclose(fp);
+        if (!replaced) return;
+        std::string path = std::string(plugin_ptr->loader->gamepath) + "modloader/.data/cache/player.img";
+        if (write_img(path, items, key)) g_playerimg = path;
+    }
+
+    // Does `path` end in `tail`, case and slash direction ignored?
+    bool ends_with(const char* path, const char* tail)
+    {
+        size_t len = strlen(path), n = strlen(tail);
+        if (len < n) return false;
+        for (size_t i = 0; i < n; ++i)
+        {
+            char a = path[len - n + i], b = tail[i];
+            if ((a == '/' ? '\\' : tolower((unsigned char)a)) != (b == '/' ? '\\' : tolower((unsigned char)b))) return false;
+        }
         return true;
     }
 
@@ -467,16 +560,12 @@ namespace
             const char* base = strrchr(path, '/'); base = base ? base + 1 : path;
             if (!strcasecmp(base, t_png->filename.c_str())) return t_png->relpath.c_str();   // relative to the game root
         }
-        size_t len = strlen(path), n = sizeof(kImgGamePath) - 1;
-        if (!g_imgpath.empty() && len >= n)
+        size_t len = strlen(path);
+        if (!g_imgpath.empty() && ends_with(path, kImgGamePath)) return g_imgpath.c_str();
+        if (ends_with(path, kPlayerImg))
         {
-            bool same = true;   // case and slash direction ignored
-            for (size_t i = 0; i < n && same; ++i)
-            {
-                char a = path[len - n + i], b = kImgGamePath[i];
-                same = (a == '/' ? '\\' : tolower((unsigned char)a)) == (b == '/' ? '\\' : tolower((unsigned char)b));
-            }
-            if (same) return g_imgpath.c_str();
+            std::call_once(g_player_once, build_player_img);
+            return g_playerimg.empty() ? nullptr : g_playerimg.c_str();
         }
         // COLFILE lines of gta.dat (and readmes) open the .col by path: send them to the mod's file of that name and keep
         // it out of the stream image, as PC's std.stream does (non-streamed resource). LoadLevel opens these on the game
@@ -565,7 +654,8 @@ class StreamPlugin : public modloader::basic_plugin
             if (!g_tex_layout_ok) Log("Warning: unexpected TextureDatabaseRuntime layout; texture replacement disabled.");
             else if (!ml::hook("_ZN22TextureDatabaseRuntime15LoadFullTextureEj", &LoadFullTexture_hook, &LoadFullTexture_orig)
                   || !ml::hook("_ZN15TextureDatabase14GetPNGFilenameEPcPKc", &GetPNGFilename_hook, &GetPNGFilename_orig)
-                  || !ml::hook("_ZN22TextureDatabaseRuntime10GetTextureEPKc", &GetTexture_hook, &GetTexture_orig))
+                  || !ml::hook("_ZN22TextureDatabaseRuntime10GetTextureEPKc", &GetTexture_hook, &GetTexture_orig)
+                  || !ml::hook("_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_", &FindRasterFormat_hook, &FindRasterFormat_orig))
                 g_tex_layout_ok = false, Log("Warning: could not hook the texture database; texture replacement disabled.");
             if (!ml::hook("_Z16GetNameAndDamagePKcPcRb", &GetNameAndDamage_hook, &GetNameAndDamage_orig))
                 Log("Warning: could not hook GetNameAndDamage; long frame names in models can crash the game.");

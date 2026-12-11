@@ -24,6 +24,7 @@ namespace injector
                 bool is_enabled = false;
                 bool patched    = false;
                 TableMap tmap;
+                std::map<hash_type, std::map<uint32_t, string_container>> keyed;   // .gxt texts: table -> game key hash
                 GetType orig = nullptr;
                 std::recursive_mutex mutex;
             };
@@ -45,6 +46,14 @@ namespace injector
                 {
                     std::lock_guard<std::recursive_mutex> lock(data().mutex);
                     if (const char* v = FindFromKey(key)) return (const uint16_t*)v;
+                    if (!data().keyed.empty())
+                    {
+                        // .gxt files keep only each key's hash: the game's own (CKeyGen::GetUppercaseKey) finds them
+                        static auto hash = ml::sym<uint32_t(const char*)>("_ZN7CKeyGen15GetUppercaseKeyEPKc");
+                        uint32_t h = hash ? hash(key) : 0;
+                        for (auto& t : data().keyed)
+                            if (auto it = t.second.find(h); hash && it != t.second.end()) return (const uint16_t*)it->second.data();
+                    }
                 }
                 return data().orig(self, key);
             }
@@ -66,10 +75,18 @@ namespace injector
                 data().tmap[table][GetHash(key)] = to_wchar(value, len);
             }
             static void set(const char* key, const char* value, size_t len, hash_type table = 0) { add(key, value, len, table); }
+            // A text by the game's hash of its key (what a .gxt file stores); `value` is 16-bit and ends in nulls
+            static void add_keyed(uint32_t key, string_container value, hash_type table)
+            {
+                patch();
+                std::lock_guard<std::recursive_mutex> lock(data().mutex);
+                data().keyed[table][key] = std::move(value);
+            }
             static void remove_table(hash_type table = 0)
             {
                 std::lock_guard<std::recursive_mutex> lock(data().mutex);
                 data().tmap.erase(table);
+                data().keyed.erase(table);
             }
             static void enable(bool e = true) { if (e) patch(); data().is_enabled = e; }
             static void disable_patching(bool = true) {}

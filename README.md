@@ -11,8 +11,9 @@ compiles, plus the Android code. The full PC project is at [thelink2012/modloade
 
 ## Using it
 
-The mods folder is `Android/data/com.rockstargames.gtasa/files/modloader/` on the phone's storage. The game creates it
-on the first run. Put each mod in its own subfolder. The log is `modloader/modloader.log`.
+The mods folder is `Android/data/com.rockstargames.gtasa/files/modloader/` on the phone's storage, or another folder
+when the process sets `ML_GAME_ROOT` to its parent before loading Mod Loader (the morphe patches set
+`/storage/emulated/0/GTASA` once the game has All files access). The game creates it on the first run. Put each mod in its own subfolder. The log is `modloader/modloader.log`.
 
 Loose game files in `Android/data/com.rockstargames.gtasa/files/` (the game folder) replace the APK's own copies, for
 packs made that way (for example a `texdb/` texture pack or `data/` files). A file in a mod folder still comes first.
@@ -20,9 +21,10 @@ packs made that way (for example a `texdb/` texture pack or `data/` files). A fi
 | Mod content | Plugin | Notes |
 |---|---|---|
 | Data files (`handling.cfg`, `gta.dat`, `*.ide`, `carcols`, `timecyc`, ...) | std.data | upstream plugin; files are merged with the stock ones |
-| Text (`*.fxt`) | std.text | upstream plugin |
+| Text (`*.fxt`, `*.gxt`) | std.text | upstream plugin; a `.gxt` (PC 8-bit or mobile 16-bit) named like the game's language file (`american.gxt` ...) adds and replaces single texts |
 | Scripts (`main.scm`, ...) | std.scm | upstream plugin |
 | Models and streamed files (`*.dff`, `*.col`, `*.ifp`, `*.ipl`, `*.rrr`, `nodes*.dat`, `*.scm` in img folders, `.img` folders) | std.stream | Android rewrite; packed into one cached IMG at startup |
+| CJ's clothes (a `*.dff` named like one in `player.img`) | std.stream | the game gets a cached copy of `player.img` with the mod's models in their place; clothes textures go by name like any other |
 | Textures: PC `*.txd`, or `<texture name>.png` | std.stream | PC TXDs are converted to PNG once and cached; textures are replaced by name, and new names are added |
 | `effects.fxp`, grass and plant models | std.fx | Android rewrite |
 | Native plugins (`*.so`, arm64-v8a) | std.asi | Android rewrite; the `.so` is loaded at startup the way PC loads an `.asi` |
@@ -73,7 +75,6 @@ Limits:
 - PC `.asi`, `.dll` and `.cleo` plugins can't run on Android. The log names them.
 - WAV sounds must be mono 16-bit PCM, and stream tracks must be MP3.
 - 4-bit palette textures are skipped.
-- Player clothing (`player.img`) isn't handled.
 
 ## Building
 
