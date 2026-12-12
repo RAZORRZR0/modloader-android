@@ -10,6 +10,7 @@
 #include <cwchar>
 #include <string>
 #include <mutex>
+#include <unordered_map>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fnmatch.h>
@@ -64,21 +65,48 @@ typedef struct _SECURITY_ATTRIBUTES* LPSECURITY_ATTRIBUTES;
 void ml_set_fileopen_trace(bool on);
 bool ml_get_fileopen_trace();
 
+// Real name of `comp` in directory `dir`, case ignored; `comp` itself when there is none. Listings are cached: under
+// /storage every opendir/access is a FUSE round trip, and std.stream resolves thousands of paths per directory at
+// startup (one listing per path made that O(files x directory size), ~35 s). A miss re-lists only when the
+// directory's mtime changed, so files created later are still found.
+inline std::string ml_dir_match(const std::string& dir, const std::string& comp)
+{
+    struct listing { timespec mtime{}; bool listed = false; std::unordered_map<std::string, std::string> names; };
+    static std::mutex m;
+    static std::unordered_map<std::string, listing> cache;
+    auto lower = [](std::string v) { for (auto& c : v) c = (char)tolower((unsigned char)c); return v; };
+    const std::string key = lower(comp), path = dir.empty() ? "." : dir;
+    std::lock_guard<std::mutex> lock(m);
+    listing& l = cache[path];
+    if (l.listed)
+        if (auto f = l.names.find(key); f != l.names.end()) return f->second;
+    struct stat st{};
+    stat(path.c_str(), &st);
+    if (l.listed && st.st_mtim.tv_sec == l.mtime.tv_sec && st.st_mtim.tv_nsec == l.mtime.tv_nsec) return comp;
+    l.listed = true; l.mtime = st.st_mtim; l.names.clear();
+    if (DIR* d = opendir(path.c_str()))
+    {
+        while (dirent* e = readdir(d)) l.names.emplace(lower(e->d_name), e->d_name);   // first of equal names wins
+        closedir(d);
+    }
+    auto f = l.names.find(key);
+    return f != l.names.end() ? f->second : comp;
+}
+
 inline std::string ml_path(const char* p)
 {
     std::string s = p ? p : "";
     for (auto& c : s) if (c == '\\') c = '/';
-    if (s.empty() || access(s.c_str(), F_OK) == 0) return s;
+    if (s.empty()) return s;
     // Upstream lowercases absolute paths too, and the app can't list /storage/emulated/0 to recover the case:
-    // take the game root (cwd, real case) as is.
+    // take the game root (cwd, real case) as is, and match only the components after it.
+    std::string out = s[0] == '/' ? "/" : "";
     char cwd[512];
     if (s[0] == '/' && getcwd(cwd, sizeof(cwd)))
     {
         size_t n = strlen(cwd);
-        if (s.size() > n && s[n] == '/' && !strncasecmp(s.c_str(), cwd, n)) s.replace(0, n, cwd);
-        if (access(s.c_str(), F_OK) == 0) return s;
+        if (s.size() > n && s[n] == '/' && !strncasecmp(s.c_str(), cwd, n)) out = std::string(cwd) + '/';
     }
-    std::string out = s[0] == '/' ? "/" : "";
     size_t i = out.size();
     while (i <= s.size())
     {
@@ -86,15 +114,7 @@ inline std::string ml_path(const char* p)
         std::string comp = s.substr(i, j - i);
         if (!comp.empty())
         {
-            std::string cand = out + comp;
-            if (comp != "." && comp != ".." && access(cand.c_str(), F_OK) != 0)
-                if (DIR* d = opendir(out.empty() ? "." : out.c_str()))
-                {
-                    while (dirent* e = readdir(d))
-                        if (!strcasecmp(e->d_name, comp.c_str())) { cand = out + e->d_name; break; }
-                    closedir(d);
-                }
-            out = cand;
+            out += comp == "." || comp == ".." ? comp : ml_dir_match(out, comp);
             if (j < s.size()) out += '/';
         }
         i = j + 1;
