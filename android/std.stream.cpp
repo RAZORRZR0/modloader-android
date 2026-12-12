@@ -11,12 +11,14 @@
 #include <ml_android.h>
 #include <fnmatch.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <algorithm>
 #include <vector>
 #include <map>
+#include <set>
 #include <mutex>
 #include <shared_mutex>
 #include "txd_convert.hpp"
@@ -43,6 +45,59 @@ namespace
 
     void (*LoadCdDirectory_orig)(const char*, int);
 
+    // A mod's .img that gta.dat (or a mod's loader.txt) names is a game image of its own: the game opens it through
+    // transform() and reads it in place. Copying a big map's images into stream.img would take gigabytes. The others
+    // are merged into stream.img as before, once LoadLevel has said which images it opens (prepare_pass).
+    std::vector<const modloader::file*> g_imgs;     // every mod .img
+    std::set<const modloader::file*> g_imgs_opened; // of those, the ones the game opened as images
+    std::mutex g_imgs_mutex;
+
+    // Texture databases in mods (texdb/<name>/<name>.txt with src/<texture>.png, the game's own PNG format): the game
+    // reads them through transform(); a model streamed from an image named <folder>\<name>.IMG uses database <name>.
+    std::map<std::string, std::string> g_texdbs;   // lowercase database name -> its mod folder, relative to the game root
+
+    // The game asks for texdb/<name>/... in its own case (the database name lowercase); ml_path would then list the
+    // folder of thousands of PNGs on every open. Each database's folders are listed once: lowercase -> real path.
+    std::map<std::string, std::map<std::string, std::string>> g_texdb_files;
+    std::mutex g_texdb_mutex;
+
+    void list_dir(const std::string& dir, const std::string& prefix, std::map<std::string, std::string>& out)
+    {
+        if (DIR* d = opendir(dir.c_str()))
+        {
+            while (dirent* e = readdir(d))
+                if (e->d_name[0] != '.') out[lower(prefix + e->d_name)] = dir + "/" + e->d_name;
+            closedir(d);
+        }
+    }
+
+    const char* texdb_path(const std::string& db, const char* rest)
+    {
+        std::lock_guard<std::mutex> lock(g_texdb_mutex);
+        auto& files = g_texdb_files[db];
+        if (files.empty())
+        {
+            std::string root = ml_path((std::string(plugin_ptr->loader->gamepath) + g_texdbs[db] + "texdb/" + db).c_str());
+            list_dir(root, "", files);
+            list_dir(root + "/src", "src/", files);
+            files[""] = root;   // listed
+        }
+        auto it = files.find(lower(rest));
+        return it != files.end() ? it->second.c_str() : nullptr;
+    }
+
+    bool is_texdb_path(const char* p) { return !strncasecmp(p, "texdb", 5) && (p[5] == '/' || p[5] == '\\'); }
+
+    // "name" for a mod's texdb/<name>/<name>.txt, else ""
+    std::string texdb_of(const modloader::file& f)
+    {
+        if (!is_texdb_path(f.filedir())) return "";
+        std::string rel = lower(f.filedir() + 6);
+        std::replace(rel.begin(), rel.end(), '\\', '/');
+        size_t slash = rel.find('/');
+        return slash != rel.npos && rel.compare(slash + 1, rel.npos, rel.substr(0, slash) + ".txt") == 0 ? rel.substr(0, slash) : "";
+    }
+
     // ---- textures ----
     // Android has no streamed TXDs (CTxdStore::LoadTxd is a stub): textures come from TextureDatabaseRuntime by name.
     // Its LoadFullTexture(index) already has a PNG branch (taken when the database has no .dat file, field +0xa0 == 0):
@@ -56,8 +111,10 @@ namespace
         std::string what;               // for the log
     };
     std::map<std::string, tex_src> g_textures;      // lowercase texture name -> png
-    std::shared_mutex g_tex_mutex;          // unique while +0xa0 is flipped for one load, shared otherwise
+    std::shared_mutex g_tex_mutex;
+    std::set<void*> g_moddbs;               // TextureDatabaseRuntime* of mods' databases (SetCurrentTxd_hook loads them)          // unique while +0xa0 is flipped for one load, shared otherwise
     thread_local const tex_src* t_png;      // set while one of our textures loads on this thread
+    thread_local bool t_moddb;              // set while a texture of a mod's database loads on this thread
     bool g_tex_layout_ok;
     const size_t kRtHasDat = 0xa0, kRtEntries = 0x28, kEntrySize = 31;   // as LoadFullTexture/GetRWTexture use them
     unsigned (*LoadFullTexture_orig)(void*, unsigned);
@@ -85,6 +142,20 @@ namespace
 
     unsigned LoadFullTexture_hook(void* self, unsigned index)
     {
+        if (g_tex_layout_ok && !g_moddbs.empty())
+        {
+            std::unique_lock lock(g_tex_mutex);
+            if (g_moddbs.count(self))
+            {
+                // A mod's database: its .dat is a stub, the texture is texdb/<name>/src/<texture>.png (GetPNGFilename)
+                int& has_dat = *(int*)((char*)self + kRtHasDat);
+                int saved = has_dat;
+                has_dat = 0; t_moddb = true;
+                unsigned r = LoadFullTexture_orig(self, index);
+                has_dat = saved; t_moddb = false;
+                return r;
+            }
+        }
         if (g_tex_layout_ok && !g_textures.empty())
         {
             const char* name = *(const char**)(*(char**)((char*)self + kRtEntries) + size_t(index) * kEntrySize);
@@ -124,10 +195,10 @@ namespace
     int FindRasterFormat_hook(void* img, int type, int* w, int* h, int* depth, int* format)
     {
         int r = FindRasterFormat_orig(img, type, w, h, depth, format);
-        if (r && t_png && (*depth != 32 || (*format & 0xFF00) != 0x0500))
+        if (r && (t_png || t_moddb) && (*depth != 32 || (*format & 0xFF00) != 0x0500))
         {
             static int logged;
-            if (logged++ < 5) plugin_ptr->Log("Texture %s: raster format 0x%x (%d bits) made 8888.", t_png->what.c_str(), *format, *depth);
+            if (t_png && logged++ < 5) plugin_ptr->Log("Texture %s: raster format 0x%x (%d bits) made 8888.", t_png->what.c_str(), *format, *depth);
             *depth = 32;
             *format = (*format & 0xFF) | 0x0500;    // rwRASTERFORMAT8888, no mipmap flags
         }
@@ -285,6 +356,38 @@ namespace
         LoadCollisionModelVer3(col3.data() + 32, (uint32_t)col3.size() - 32, model, name);
         static int logged;
         if (logged++ < 20) plugin_ptr->Log("Collision model \"%s\" (version 1) loaded as COL3.", name ? name : "");
+    }
+
+    // CStreaming::ConvertBufferToObject passes the database named after the model's image (the text after its first
+    // '\\'); the game has loaded only its own, and registers a null one for any other (a crash in GetTexture). Load it
+    // from the mods' texture databases, else use the world's, gta3, as for Mod Loader's stream image.
+    void (*SetCurrentTxd_orig)(int, const char*);
+    void SetCurrentTxd_hook(int slot, const char* name)
+    {
+        static auto get  = ml::sym<void*(const char*)>("_ZN22TextureDatabaseRuntime11GetDatabaseEPKc");
+        static auto load = ml::sym<void*(const char*, bool, int)>("_ZN22TextureDatabaseRuntime4LoadEPKcb21TextureDatabaseFormat");
+        if (name && get && load && !get(name))
+        {
+            const char* base = strrchr(name, '\\');
+            base = base ? base + 1 : name;
+            static std::mutex m;
+            std::lock_guard<std::mutex> lock(m);
+            if (get(base)) name = base;
+            else if (g_texdbs.count(lower(base)) && load(base, false, 6 /* the GPU's format, as CGame::InitialiseRenderWare */) && get(base))
+            {
+                std::unique_lock tl(g_tex_mutex);
+                g_moddbs.insert(get(base));
+                plugin_ptr->Log("Loaded texture database \"%s\".", base);
+                name = base;
+            }
+            else
+            {
+                static std::set<std::string> told;
+                if (told.insert(base).second) plugin_ptr->Log("No texture database \"%s\"; models from its image use gta3.", base);
+                name = "gta3";
+            }
+        }
+        SetCurrentTxd_orig(slot, name);
     }
 
     bool better(const modloader::file* a, const modloader::file* b);
@@ -561,6 +664,24 @@ namespace
             if (!strcasecmp(base, t_png->filename.c_str())) return t_png->relpath.c_str();   // relative to the game root
         }
         size_t len = strlen(path);
+        if (!g_texdbs.empty() && !strncasecmp(path, "texdb/", 6))
+        {
+            const char* db = path + 6;
+            const char* slash = strchr(db, '/');
+            auto it = slash ? g_texdbs.find(lower(std::string(db, slash))) : g_texdbs.end();
+            if (it != g_texdbs.end()) return texdb_path(it->first, slash + 1);
+        }
+        if (len > 4 && !strcasecmp(path + len - 4, ".img"))
+        {
+            std::lock_guard<std::mutex> lock(g_imgs_mutex);
+            for (auto* f : g_imgs)
+                if (strpbrk(f->filedir(), "/\\") && ends_with(path, f->filedir()))   // in a folder: never one of the game's own
+                {
+                    if (g_imgs_opened.insert(f).second) plugin_ptr->Log("Game image \"%s\" read from \"%s\".", path, f->filepath());
+                    static thread_local std::string p;
+                    return (p = f->fullpath()).c_str();
+                }
+        }
         if (!g_imgpath.empty() && ends_with(path, kImgGamePath)) return g_imgpath.c_str();
         if (ends_with(path, kPlayerImg))
         {
@@ -604,6 +725,13 @@ namespace
     void prepare_pass()
     {
         g_loaded_mine = false;
+        {
+            static bool merged;     // once: the image list and the mods don't change until a restart
+            std::lock_guard<std::mutex> lock(g_imgs_mutex);
+            for (auto* f : g_imgs)
+                if (!merged && !g_imgs_opened.count(f)) add_img_entries(*f);
+            merged = true;
+        }
         if (g_entries.empty() || !build_img()) return;
         // Registered once: the image list is only cleared by CStreaming::InitImageList, at CGame::Init1. The slot comes
         // from AddImageToList and not from reading ms_files, which a limit adjuster may move to a larger table.
@@ -632,7 +760,7 @@ class StreamPlugin : public modloader::basic_plugin
     public:
         const info& GetInfo()
         {
-            static const char* extable[] = { "img", "dff", "col", "ipl", "dat", "ifp", "rrr", "scm", "txd", "png", 0 };
+            static const char* extable[] = { "img", "dff", "col", "ipl", "dat", "ifp", "rrr", "scm", "txd", "png", "txt", 0 };
             static const info xinfo      = { "std.stream", get_version_by_date(), "LINK/2012", 52, extable };
             return xinfo;
         }
@@ -647,6 +775,8 @@ class StreamPlugin : public modloader::basic_plugin
                   || !ml::hook("_ZN22TextureDatabaseRuntime10GetTextureEPKc", &GetTexture_hook, &GetTexture_orig)
                   || !ml::hook("_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_", &FindRasterFormat_hook, &FindRasterFormat_orig))
                 g_tex_layout_ok = false, Log("Warning: could not hook the texture database; texture replacement disabled.");
+            if (!ml::hook("_ZN9CTxdStore13SetCurrentTxdEiPKc", &SetCurrentTxd_hook, &SetCurrentTxd_orig))
+                Log("Warning: could not hook CTxdStore::SetCurrentTxd; models in images of their own crash the game.");
             if (!ml::hook("_Z16GetNameAndDamagePKcPcRb", &GetNameAndDamage_hook, &GetNameAndDamage_orig))
                 Log("Warning: could not hook GetNameAndDamage; long frame names in models can crash the game.");
             LoadCollisionModelVer3 = ml::sym<void(uint8_t*, uint32_t, void*, const char*)>("_ZN11CFileLoader22LoadCollisionModelVer3EPhjR9CColModelPKc");
@@ -660,6 +790,7 @@ class StreamPlugin : public modloader::basic_plugin
         int GetBehaviour(modloader::file& f)
         {
             if (f.is_dir()) return MODLOADER_BEHAVIOUR_NO;
+            if (is_texdb_path(f.filedir())) { f.behaviour = f.hash; return MODLOADER_BEHAVIOUR_YES; }
             if (f.is_ext("img") || f.is_ext("png") || f.is_ext("txd") || (!_stricmp(f.filename(), "ped.ifp") && !_stricmp(GetPathComponentBack<char>(f.filedir(), 2).c_str(), "anim"))
                 || accepts(f))
             {
@@ -675,7 +806,17 @@ class StreamPlugin : public modloader::basic_plugin
             {
                 Log("Warning: \"%s\" needs a game restart to take effect.", f.filedir());   // shortcut: no hot reload
             }
-            if (f.is_ext("img")) { add_img_entries(f); return true; }
+            if (is_texdb_path(f.filedir()))
+            {
+                // texdb/<name>/<name>.txt names a database; its other files are read through transform()
+                if (std::string db = texdb_of(f); !db.empty())
+                {
+                    g_texdbs[db] = std::string(f.filepath(), f.filedir() - f.filepath());
+                    Log("Texture database \"%s\" from \"%s\".", db.c_str(), g_texdbs[db].c_str());
+                }
+                return true;
+            }
+            if (f.is_ext("img")) { std::lock_guard<std::mutex> lock(g_imgs_mutex); g_imgs.push_back(&f); return true; }
             if (f.is_ext("txd")) { install_txd(f); return true; }
             if (f.is_ext("png"))
             {
@@ -703,6 +844,12 @@ class StreamPlugin : public modloader::basic_plugin
             for (auto it = g_nonstream.begin(); it != g_nonstream.end();)
                 it = it->second == &f ? g_nonstream.erase(it) : std::next(it);
             if (g_pedifp == &f) g_pedifp = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(g_imgs_mutex);
+                g_imgs.erase(std::remove(g_imgs.begin(), g_imgs.end(), &f), g_imgs.end());
+                g_imgs_opened.erase(&f);
+            }
+            if (std::string db = texdb_of(f); !db.empty()) g_texdbs.erase(db);
             for (auto it = g_textures.begin(); it != g_textures.end();)
                 it = it->second.owner == &f ? g_textures.erase(it) : std::next(it);
             return true;
