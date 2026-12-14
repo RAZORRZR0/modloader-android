@@ -1,6 +1,6 @@
 id=gtasa_modloader
 name=GTA SA 2.11 Mod Loader
-version=v0.3.11-android.2
-versionCode=2
+version=v0.4.1-dev.1
+versionCode=3
 author=RAZORRZR0
 description=Loads Mod Loader and the mods in Android/data/com.rockstargames.gtasa/files/modloader/ into the unmodified game. Needs Zygisk.

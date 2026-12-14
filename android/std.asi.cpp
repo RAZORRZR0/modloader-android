@@ -7,6 +7,8 @@
 //  - only 64-bit ARM ELF files can load into this process; anything else is refused with a clear message;
 //  - PC .asi/.dll files are claimed only to tell the user they can't run here.
 // CLEO scripts (.cs/.cm) are not handled: CLEO Android is a separate runtime.
+// AML mods (they export __GetModInfo) get libAML.so, our AML host (android/aml.cpp): loaded here before any mod, so
+// the mod's constructor finds it; then OnModPreLoad after its dlopen, OnModLoad/OnAllModsLoaded after the batch.
 #include <stdinc.hpp>
 #include <ml_android.h>
 #include <dlfcn.h>
@@ -20,11 +22,15 @@ namespace
     struct loaded { const modloader::file* file; void* handle; };
     std::list<loaded> g_loaded;
 
+    // libAML.so's entry points for std.asi (android/aml.cpp)
+    int  (*aml_mod_loaded)(void* handle, const char* where, char* why, size_t whyLen);
+    void (*aml_mods_ready)();
+
     // Libraries this process already has (or that are modloader itself): never load a second copy
     bool forbidden(const char* name)
     {
         return !strcasecmp(name, "libGame.so") || !strcasecmp(name, "libmodloader.so") || !strncasecmp(name, "libstd.", 7)
-            || !strncasecmp(name, "libshadowhook", 13) || !strcasecmp(name, "libc++_shared.so");
+            || !strncasecmp(name, "libshadowhook", 13) || !strcasecmp(name, "libc++_shared.so") || !strcasecmp(name, "libAML.so");
     }
 
     // "" if `path` is a 64-bit ARM shared object, else why not
@@ -69,7 +75,27 @@ class AsiPlugin : public modloader::basic_plugin
             return xinfo;
         }
 
-        bool OnStartup()  { return true; }
+        bool OnStartup()
+        {
+            // From our own folder: the APK's lib dir, or the Zygisk module's copy (not on the default search path).
+            // Once loaded, a mod's dlopen("libAML.so") finds it by soname.
+            Dl_info di{};
+            std::string aml = "libAML.so";
+            if (dladdr((void*)&check_elf, &di) && di.dli_fname)
+            {
+                aml = di.dli_fname;
+                aml = aml.substr(0, aml.rfind('/') + 1) + "libAML.so";
+            }
+            if (void* h = dlopen(aml.c_str(), RTLD_NOW))
+            {
+                aml_mod_loaded = (decltype(aml_mod_loaded))dlsym(h, "aml_mod_loaded");
+                aml_mods_ready = (decltype(aml_mods_ready))dlsym(h, "aml_mods_ready");
+            }
+            if (!aml_mod_loaded || !aml_mods_ready) Log("Warning: libAML.so not loaded (%s); AML mods will not work.", dlerror());
+            return true;
+        }
+
+        void Update() { if (aml_mods_ready) aml_mods_ready(); }
         bool OnShutdown() { return true; }   // like upstream, plugins stay loaded until the process exits
 
         int GetBehaviour(modloader::file& f)
@@ -138,7 +164,14 @@ class AsiPlugin : public modloader::basic_plugin
                 return false;
             }
             g_loaded.push_back({ &f, h });
-            Log("Loaded native plugin \"%s\".", f.filedir());
+            char why[128] = "";
+            int aml = aml_mod_loaded ? aml_mod_loaded(h, f.filedir(), why, sizeof(why)) : 0;
+            if (aml < 0)
+            {
+                Log("Warning: AML mod \"%s\" not started: %s.", f.filedir(), why);
+                return true;   // already loaded: can't be unloaded safely
+            }
+            Log(aml ? "Loaded AML mod \"%s\"." : "Loaded native plugin \"%s\".", f.filedir());
             return true;
         }
 

@@ -29,6 +29,7 @@ packs made that way (for example a `texdb/` texture pack or `data/` files). A fi
 | Texture databases: `texdb/<name>/<name>.txt` and `src/*.png` | std.stream | loaded when a model of the image `<name>.img` streams in (the game names a model's database after its image); textures load from the PNGs. `tools/eagle/convert.py` in the limit adjuster writes them |
 | `effects.fxp`, grass and plant models | std.fx | Android rewrite |
 | Native plugins (`*.so`, arm64-v8a) | std.asi | Android rewrite; the `.so` is loaded at startup the way PC loads an `.asi` |
+| AML mods (`*.so` built for AndroidModLoader) | std.asi + `libAML.so` | Mod Loader provides AML's interface (1.4.1); `libGTASA.so` is mapped to `libGame.so` |
 | Sounds: `<PAK>/Bank_NNN/sound_NNN.wav` or `.mp3`; music and streams: `<ARCHIVE>/Track_NNN.mp3` | std.bank | Android rewrite; replaces single entries of `audio/sfx/*.osw` and `audio/streams/*.osw` |
 
 ### In-game menu
@@ -74,6 +75,10 @@ later. The C declarations are in `compat/ml_android.h`.
 Limits:
 - Mod files (models, textures, data, sounds) are read at startup: adding, changing or removing them needs a restart.
 - PC `.asi`, `.dll` and `.cleo` plugins can't run on Android. The log names them.
+- AML mods made for 2.10 load, but a mod that uses hard-coded 2.10 addresses (instead of symbol names) won't work
+  right on 2.11 and needs a 2.11 build. Logcat tag `AML` lists each game symbol a mod could not find.
+- AML features not provided: the saved key/value store (MLS), toasts and dialogs (logged only), `HookInline`, Java,
+  asset and download helpers, MD5, and mod dependency checks.
 - WAV sounds must be mono 16-bit PCM, and stream tracks must be MP3.
 - 4-bit palette textures are skipped.
 

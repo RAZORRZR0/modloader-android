@@ -75,6 +75,13 @@ ml_plugin(std.stream android/std.stream.cpp)   # Android rewrite: mod files pack
 target_link_libraries(std.stream z)   # PNG output of converted .txd textures
 ml_plugin(std.fx android/std.fx.cpp)   # Android rewrite: models/ loose files by name; its .txd part is std.stream's
 ml_plugin(std.asi android/std.asi.cpp)   # Android rewrite: dlopen .so mods (copied out of noexec storage)
+# libAML.so: AML host for AML mods (std.asi loads it first); shadowhook/xdl come from libmodloader.so (one hook engine)
+add_library(AML SHARED android/aml.cpp)
+target_include_directories(AML PRIVATE third_party/aml ${SH}/include ${SH}/third_party/xdl)
+target_compile_options(AML PRIVATE -fvisibility=hidden -Wno-everything)
+target_link_libraries(AML modloader log z)
+target_link_options(AML PRIVATE -Wl,-z,max-page-size=16384)
+add_dependencies(std.asi AML)
 ml_plugin(std.bank android/std.bank.cpp)   # Android rewrite: sfx + stream entries of the .osw archives (std.bank + std.tracks)
 file(GLOB STD_DATA_SRC ${UP}/src/plugins/gta3/std.data/*.cpp ${UP}/src/plugins/gta3/std.data/data_traits/*.cpp)
 ml_plugin(std.data ${STD_DATA_SRC})
